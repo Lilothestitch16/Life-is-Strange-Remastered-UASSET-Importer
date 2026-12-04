@@ -1,14 +1,16 @@
 bl_info = {
     "name": "UE 4.23 .uasset Importer (Life is Strange Remastered)",
     "author": "community",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (2, 93, 0),
-    "location": "File > Import > Unreal Asset (.uasset, UE 4.23)",
-    "description": "Imports StaticMesh / SkeletalMesh from cooked UE4.23 packages "
-                   "with armature, skin weights and materials",
+    "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23)",
+    "description": "Imports StaticMesh / SkeletalMesh and .umap levels from cooked UE4.23 packages "
+                   "with armature, skin weights, materials, lights and volumes",
     "category": "Import-Export",
 }
 
+import json
+import math
 import os
 import re
 import struct
@@ -16,7 +18,7 @@ import struct
 import numpy as np
 
 import bpy
-from bpy.props import BoolProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Quaternion, Vector
 
@@ -273,6 +275,10 @@ def read_value(pkg, r, t, end, depth):
         return r.i32()
     if ty == "FloatProperty":
         return r.f32()
+    if ty in ("SoftObjectProperty", "SoftClassProperty"):
+        path = pkg.read_fname(r)          # FSoftObjectPath: asset path name + sub-path string
+        sub = r.fstring()
+        return path + (":" + sub if sub else "")
     if ty == "NameProperty":
         return pkg.read_fname(r)
     if ty == "ByteProperty":
@@ -2147,6 +2153,452 @@ def build_object(name, md, scale, use_normals, bl_materials):
 
 
 # ==========================================================================
+# Levels (.umap): actors, components, lights, brushes
+# ==========================================================================
+_LIGHT_CLASSES = {"DirectionalLightComponent": "SUN", "PointLightComponent": "POINT",
+                  "SpotLightComponent": "SPOT", "RectLightComponent": "AREA"}
+# Defaults of UE 4.23 components when the property is not serialized
+_LIGHT_DEFAULT_INTENSITY = {"SUN": 10.0, "POINT": 5000.0, "SPOT": 5000.0, "AREA": 5000.0}
+# UE light units -> Blender. UE exposure is automatic, so these are visual approximations only.
+SUN_STRENGTH_PER_UE = 0.3
+WATTS_PER_UE_INTENSITY = 0.02
+_MIRROR_Y = np.diag([1.0, -1.0, 1.0, 1.0])
+
+
+def ue_rotator_matrix(pitch, yaw, roll):
+    """UE FRotator (degrees) -> 3x3 rotation matrix in UE space (FRotator::Quaternion)."""
+    hp, hy, hr = (math.radians(a) * 0.5 for a in (pitch, yaw, roll))
+    sp, cp, sy, cy, sr, cr = (math.sin(hp), math.cos(hp), math.sin(hy), math.cos(hy),
+                              math.sin(hr), math.cos(hr))
+    x = cr * sp * sy - sr * cp * cy
+    y = -cr * sp * cy - sr * cp * sy
+    z = cr * cp * sy - sr * sp * cy
+    w = cr * cp * cy + sr * sp * sy
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def ue_local_matrix(props):
+    loc = props.get("RelativeLocation") or (0.0, 0.0, 0.0)
+    rot = props.get("RelativeRotation") or (0.0, 0.0, 0.0)
+    scl = props.get("RelativeScale3D") or (1.0, 1.0, 1.0)
+    M = np.eye(4)
+    M[:3, :3] = ue_rotator_matrix(*rot) * np.array(scl, dtype=float)[None, :]
+    M[:3, 3] = loc
+    return M
+
+
+def ue_to_blender_matrix(M, scale):
+    """4x4 UE matrix (cm, left-handed) -> 4x4 Blender matrix (scaled, right-handed): mirror Y."""
+    B = _MIRROR_Y @ M @ _MIRROR_Y
+    B[:3, 3] *= scale
+    return B
+
+
+def model_bounds(blob, start=8):
+    """Bounds (FBoxSphereBounds: origin, half-extent, radius) of a cooked BSP Model; (origin, extent) or None."""
+    for o in range(start, min(len(blob) - 28, start + 64)):
+        f = struct.unpack_from("<7f", blob, o)
+        if not all(math.isfinite(x) and abs(x) < 1e8 for x in f):
+            continue
+        ext = math.sqrt(f[3] ** 2 + f[4] ** 2 + f[5] ** 2)
+        if ext > 1e-3 and min(f[3:6]) >= 0 and abs(f[6] - ext) <= 1e-3 * max(ext, 1.0):
+            return np.array(f[:3]), np.array(f[3:6])
+    return None
+
+
+def read_instance_matrices(blob, start):
+    """PerInstanceSMData of an (Hierarchical/Foliage) InstancedStaticMeshComponent: TBulkSerializeArray header
+    (int32 element size, int32 count) then FMatrix rows (row-vector convention, translation in row 3).
+    Returns an (N, 4, 4) array of COLUMN-convention local matrices, or None."""
+    for p in range(start, len(blob) - 8):
+        es, n = struct.unpack_from("<ii", blob, p)
+        if es not in (64, 80) or not (0 < n < 2000000) or p + 8 + n * es > len(blob):
+            continue
+        a = np.frombuffer(blob, dtype=np.uint8, count=n * es, offset=p + 8).reshape(n, es)[:, :64].copy() \
+            .view("<f4").reshape(n, 4, 4)
+        if np.isfinite(a).all() and np.allclose(a[:, 3, 3], 1.0, atol=1e-3) and np.allclose(a[:, :3, 3], 0, atol=1e-3):
+            return np.ascontiguousarray(a.transpose(0, 2, 1))
+    return None
+
+
+def level_streaming_names(pkg):
+    """Package names of the sublevels this level streams in (LevelStreaming* exports)."""
+    out = []
+    for e in pkg.exports:
+        if pkg.class_name(e).startswith("LevelStreaming"):
+            blob = pkg.export_blob(e)
+            try:
+                pr = read_tagged(pkg, Reader(blob), len(blob))
+            except Exception:
+                continue
+            v = pr.get("WorldAsset") or pr.get("PackageNameToLoad")
+            if v:
+                out.append(str(v).split(".")[0].split("/")[-1])
+    return sorted(set(out))
+
+
+def parse_level(pkg):
+    """Pure parser: returns a list of placement dicts, one per scene component of every actor.
+    keys: name, actor, actor_class, cls, kind, matrix (UE 4x4), props, actor_props, mesh (resolve dict), bounds"""
+    cache = {}
+    ends = {}
+
+    def P(i):
+        if i not in cache:
+            blob = pkg.export_blob(pkg.exports[i])
+            try:
+                rd = Reader(blob)
+                cache[i] = read_tagged(pkg, rd, len(blob))
+                ends[i] = rd.p
+            except Exception:
+                cache[i] = {}
+        return cache[i]
+
+    n = len(pkg.exports)
+    cls = [pkg.class_name(e) for e in pkg.exports]
+    comp_ids = [i for i in range(n) if cls[i].endswith("Component") and cls[i] not in ("BlueprintGeneratedClass",)]
+    actor_of = {}
+    for i in comp_ids:
+        o = pkg.exports[i]["outer"]
+        if 0 < o <= n and cls[o - 1] not in ("Level", "World"):
+            actor_of[i] = o - 1
+    root_of = {}
+    for a in set(actor_of.values()):
+        rc = P(a).get("RootComponent")
+        if isinstance(rc, int) and 0 < rc <= n:
+            root_of[a] = rc - 1
+
+    memo = {}
+
+    def world(i, depth=0):
+        if i in memo:
+            return memo[i]
+        L = ue_local_matrix(P(i))
+        parent = None
+        ap = P(i).get("AttachParent")
+        if isinstance(ap, int) and 0 < ap <= n and ap - 1 != i:
+            parent = ap - 1
+        elif i in actor_of and root_of.get(actor_of[i]) not in (None, i):
+            parent = root_of[actor_of[i]]       # un-parented component hangs off the actor's root
+        W = L if parent is None or depth > 32 else world(parent, depth + 1) @ L
+        memo[i] = W
+        return W
+
+    out = []
+    for i in comp_ids:
+        c = cls[i]
+        pr = P(i)
+        act = actor_of.get(i)
+        ap = P(act) if act is not None else {}
+        item = {"name": pkg.exports[act]["name"] if act is not None else pkg.exports[i]["name"],
+                "comp": pkg.exports[i]["name"], "actor": act, "actor_class": cls[act] if act is not None else None,
+                "cls": c, "matrix": world(i), "props": pr, "actor_props": ap, "mesh": None, "bounds": None,
+                "kind": None, "instanced": False, "instances": None}
+        if c in ("StaticMeshComponent", "InstancedStaticMeshComponent", "HierarchicalInstancedStaticMeshComponent",
+                 "SplineMeshComponent", "FoliageInstancedStaticMeshComponent"):
+            item["kind"] = "static_mesh"
+            item["instanced"] = c != "StaticMeshComponent" and c != "SplineMeshComponent"
+            ref = pr.get("StaticMesh")
+            item["mesh"] = pkg.resolve(ref) if isinstance(ref, int) else None
+            if item["instanced"]:
+                item["instances"] = read_instance_matrices(pkg.export_blob(pkg.exports[i]), ends.get(i, 0))
+        elif c == "SkeletalMeshComponent":
+            item["kind"] = "skeletal_mesh"
+            ref = pr.get("SkeletalMesh")
+            item["mesh"] = pkg.resolve(ref) if isinstance(ref, int) else None
+        elif c in _LIGHT_CLASSES:
+            item["kind"] = "light"
+        elif c == "SkyLightComponent":
+            item["kind"] = "sky"
+        elif c in ("ExponentialHeightFogComponent", "AtmosphericFogComponent"):
+            item["kind"] = "fog"
+        elif c == "BrushComponent":
+            item["kind"] = "brush"
+            ref = pr.get("Brush")
+            if not isinstance(ref, int):
+                ref = ap.get("Brush")
+            if isinstance(ref, int) and 0 < ref <= n and cls[ref - 1] == "Model":
+                item["bounds"] = model_bounds(pkg.export_blob(pkg.exports[ref - 1]))
+        elif c in ("DecalComponent", "AudioComponent") or "ReflectionCapture" in c:
+            item["kind"] = "empty"
+        else:
+            continue
+        out.append(item)
+    return out
+
+
+def _srgb_to_linear(c):
+    c = c / 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _color_linear(col):
+    if not col:
+        return (1.0, 1.0, 1.0)
+    return tuple(_srgb_to_linear(float(x)) for x in col[:3])
+
+
+def _store_props(obj, d, prefix=""):
+    for k, v in d.items():
+        try:
+            if isinstance(v, (bool, int, float, str)):
+                obj[prefix + k] = v
+            elif isinstance(v, (tuple, list)) and v and all(isinstance(x, (int, float)) for x in v):
+                obj[prefix + k] = [float(x) for x in v]
+            elif isinstance(v, dict):
+                obj[prefix + k] = json.dumps(v, default=str)[:30000]
+        except Exception:
+            pass
+
+
+def _move_to_collection(obj, coll):
+    for c in list(obj.users_collection):
+        c.objects.unlink(obj)
+    coll.objects.link(obj)
+    for ch in obj.children:
+        _move_to_collection(ch, coll)
+
+
+def _lamp_matrix(B):
+    """Blender lights shine along local -Z, Unreal lights along local +X; drop scale."""
+    loc, rot, _ = Matrix(B.tolist()).decompose()
+    fix = Matrix.Rotation(math.radians(-90.0), 4, 'Y')
+    return Matrix.Translation(loc) @ rot.to_matrix().to_4x4() @ fix
+
+
+def build_level(ctx, pkg, opt, report, import_mesh):
+    """Create Blender objects for a parsed level. import_mesh(ctx, pkg, exp, cls) -> list of new objects."""
+    items = parse_level(pkg)
+    if not items:
+        report({'WARNING'}, "No placeable components found in this level")
+        return 0
+    name = os.path.splitext(os.path.basename(pkg.path))[0]
+    root = bpy.data.collections.new(name)
+    bpy.context.scene.collection.children.link(root)
+    subs = {}
+
+    def coll(kind):
+        if kind not in subs:
+            c = bpy.data.collections.new("%s_%s" % (name, kind))
+            root.children.link(c)
+            subs[kind] = c
+        return subs[kind]
+
+    meshes = {}
+    created = 0
+    missing = set()
+    skipped_instanced = 0
+    total_instances = 0
+    cut = 0
+    for it in items:
+        B = ue_to_blender_matrix(it["matrix"], opt.scale)
+        pr, kind = it["props"], it["kind"]
+        label = it["name"] if it["actor"] is not None else it["comp"]
+        obj = None
+        if kind in ("static_mesh", "skeletal_mesh"):
+            if not opt.import_level_meshes:
+                continue
+            if it.get("instanced") and it.get("instances") is None:
+                skipped_instanced += 1
+            ref = it["mesh"]
+            f = ctx.find_package_file(ref["package"]) if ref and ref.get("package") else None
+            if f is None:
+                if ref:
+                    missing.add(ref.get("package") or ref["name"])
+                obj = bpy.data.objects.new(label, None)
+                obj.empty_display_type = 'PLAIN_AXES'
+                obj["missing_mesh"] = (ref or {}).get("package") or (ref or {}).get("name") or ""
+                coll("Meshes").objects.link(obj)
+            else:
+                key = f
+                if key in meshes and kind == "static_mesh" and meshes[key].type == 'MESH':
+                    obj = bpy.data.objects.new(label, meshes[key].data)     # shared mesh data
+                    coll("Meshes").objects.link(obj)
+                else:
+                    mp = ctx.load_package(f)
+                    exp = None
+                    if mp is not None:
+                        want = "StaticMesh" if kind == "static_mesh" else "SkeletalMesh"
+                        exp = next((e for e in mp.exports if mp.class_name(e) == want), None)
+                    new = import_mesh(ctx, mp, exp, want) if exp is not None else []
+                    top = [o for o in new if o.parent is None]
+                    if not top:
+                        missing.add(ref["package"])
+                        continue
+                    obj = top[0]
+                    obj.name = label
+                    for o in new:
+                        _move_to_collection(o, coll("Meshes")) if o.parent is None else None
+                    if kind == "static_mesh":
+                        meshes[key] = obj
+            obj.matrix_world = Matrix(B.tolist())
+            if it.get("instanced") and it.get("instances") is not None:
+                inst = it.get("instances")
+                total_instances += len(inst)
+                shown = inst[:max(0, int(opt.max_instances))]
+                cut += len(inst) - len(shown)
+                if obj.type == 'MESH':
+                    for k, Mi in enumerate(shown):
+                        o2 = bpy.data.objects.new("%s.%d" % (label, k + 1), obj.data)
+                        coll("Instances").objects.link(o2)
+                        o2.matrix_world = Matrix(ue_to_blender_matrix(it["matrix"] @ Mi, opt.scale).tolist())
+                    obj.hide_set(True)              # the original only carries the component transform
+                else:
+                    # mesh asset missing: keep the placement as a vertex cloud (one vertex per instance)
+                    pts = np.array([(it["matrix"] @ Mi)[:3, 3] for Mi in shown]) * np.array([1, -1, 1]) * opt.scale
+                    me = bpy.data.meshes.new(label + "_points")
+                    me.from_pydata(pts.tolist(), [], [])
+                    po = bpy.data.objects.new(label + "_instances", me)
+                    po["missing_mesh"] = obj.get("missing_mesh", "")
+                    po["instance_count"] = len(inst)
+                    coll("Instances").objects.link(po)
+        elif kind == "light":
+            lt = _LIGHT_CLASSES[it["cls"]]
+            data = bpy.data.lights.new(label, lt)
+            inten = float(pr.get("Intensity", _LIGHT_DEFAULT_INTENSITY[lt]))
+            data.color = _color_linear(pr.get("LightColor", (255, 255, 255)))
+            data.use_shadow = bool(pr.get("CastShadows", True))
+            if lt == "SUN":
+                data.energy = inten * SUN_STRENGTH_PER_UE * opt.light_scale
+                data.angle = math.radians(float(pr.get("LightSourceAngle", 0.5357)))
+            else:
+                data.energy = inten * WATTS_PER_UE_INTENSITY * opt.light_scale
+                data.shadow_soft_size = float(pr.get("SourceRadius", 0.0)) * opt.scale
+                if lt == "SPOT":
+                    outer = float(pr.get("OuterConeAngle", 44.0))
+                    inner = float(pr.get("InnerConeAngle", 0.0))
+                    data.spot_size = min(math.radians(2 * outer), math.pi)
+                    data.spot_blend = max(0.0, min(1.0, 1.0 - inner / outer)) if outer > 0 else 0.0
+            obj = bpy.data.objects.new(label, data)
+            coll("Lights").objects.link(obj)
+            obj.matrix_world = _lamp_matrix(B)
+            _store_props(obj, {k: pr[k] for k in ("Intensity", "AttenuationRadius", "SourceRadius", "Temperature",
+                                                  "bUseTemperature", "LightColor") if k in pr}, "ue_")
+        elif kind == "sky":
+            if opt.set_world:
+                w = bpy.context.scene.world or bpy.data.worlds.new("World")
+                bpy.context.scene.world = w
+                try:
+                    w.use_nodes = True
+                except Exception:
+                    pass
+                bg = w.node_tree.nodes.get("Background") if w.node_tree else None
+                if bg:
+                    bg.inputs["Color"].default_value = _color_linear(pr.get("LightColor", (255, 255, 255))) + (1.0,)
+                    bg.inputs["Strength"].default_value = 1.0 * opt.light_scale
+            obj = bpy.data.objects.new(label, None)
+            obj.empty_display_type = 'SPHERE'
+            obj.empty_display_size = 1.0
+            coll("Atmosphere").objects.link(obj)
+            obj.matrix_world = Matrix(B.tolist())
+            _store_props(obj, {k: pr[k] for k in ("Intensity", "LightColor") if k in pr}, "ue_")
+        elif kind in ("fog", "empty"):
+            obj = bpy.data.objects.new(label, None)
+            obj.empty_display_type = 'ARROWS' if kind == "fog" else 'PLAIN_AXES'
+            if "ReflectionCapture" in it["cls"] and pr.get("InfluenceRadius"):
+                obj.empty_display_type = 'SPHERE'
+                obj.empty_display_size = float(pr["InfluenceRadius"]) * opt.scale
+            coll("Atmosphere" if kind == "fog" else "Other").objects.link(obj)
+            obj.matrix_world = Matrix(B.tolist())
+            _store_props(obj, pr, "ue_")
+        elif kind == "brush":
+            bnd = it["bounds"]
+            if bnd is None:
+                continue
+            org, ext = bnd
+            sg = np.array([[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
+                           [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], dtype=float)
+            v = (org[None, :] + sg * ext[None, :]) * np.array([1, -1, 1]) * opt.scale
+            mesh = bpy.data.meshes.new(label)
+            mesh.from_pydata(v.tolist(), [], [[0, 1, 2, 3], [4, 7, 6, 5], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]])
+            mesh.update()
+            obj = bpy.data.objects.new(label, mesh)
+            obj.display_type = 'WIRE'
+            coll("Volumes").objects.link(obj)
+            obj.matrix_world = Matrix(B.tolist())
+            obj["ue_class"] = it["actor_class"] or ""
+            _store_props(obj, {k: v2 for k, v2 in it["actor_props"].items()
+                               if k in ("bUnbound", "BlendRadius", "BlendWeight", "Priority", "Settings", "bEnabled",
+                                        "BrushType")}, "ue_")
+        if obj is not None:
+            obj["ue_actor_class"] = it["actor_class"] or ""
+            created += 1
+    if "Volumes" in subs:
+        subs["Volumes"].hide_viewport = True        # volumes can be kilometres wide; unhide when needed
+    if missing:
+        report({'INFO'}, "%d mesh asset(s) not found under the Content folder (axes placed instead): %s"
+               % (len(missing), ", ".join(sorted(missing)[:5])))
+    if skipped_instanced:
+        report({'WARNING'}, "%d instanced mesh component(s): per-instance data could not be read, "
+                            "only the component origin was placed" % skipped_instanced)
+    if total_instances:
+        report({'INFO'}, "%d mesh instance(s) read%s" % (total_instances, (
+            " (%d beyond 'Max Instances' skipped)" % cut) if cut else ""))
+    streamed = level_streaming_names(pkg)
+    if streamed:
+        report({'INFO'}, "Streams %d sublevel(s) (import them separately): %s" % (
+            len(streamed), ", ".join(streamed[:8])))
+    return created
+
+
+def import_mesh_export(ctx, pkg, exp, cls, opt, report):
+    """Import one StaticMesh / SkeletalMesh export. Returns the list of created objects ([] on failure);
+    the first object without a parent is the one to place."""
+    skeletal = cls == "SkeletalMesh"
+    try:
+        md = extract_mesh(pkg, exp, skeletal)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        report({'WARNING'}, "%s: parse error: %s" % (exp["name"], e))
+        return []
+    if md is None:
+        report({'WARNING'}, "%s (%s): no inline geometry found (maybe streamed in .ubulk)" % (exp["name"], cls))
+        return []
+
+    bl_mats = []
+    if opt.import_materials and md["slots"]:
+        bl_mats = materials_for_slots(ctx, pkg, md["slots"])
+    elif opt.import_materials:
+        report({'INFO'}, "%s: material slots not located" % exp["name"])
+
+    obj = build_object(exp["name"], md, opt.scale, opt.use_normals, bl_mats)
+    created = [obj]
+
+    if skeletal and opt.import_skeleton:
+        skel = md["skeleton"]
+        if skel is None:
+            report({'WARNING'}, "%s: reference skeleton not found" % exp["name"])
+        else:
+            rig = skel
+            if opt.use_skeleton_asset:
+                asset = ctx.load_skeleton_asset(md["skeleton_ref"])
+                if asset is None:
+                    report({'INFO'}, "%s: Skeleton asset not found, using the mesh's own bones" % exp["name"])
+                else:
+                    rig = merge_skeletons(skel, asset)
+                    if rig["extra"]:
+                        report({'INFO'}, "%s: %d mesh bone(s) not in the Skeleton asset were added: %s"
+                               % (exp["name"], len(rig["extra"]), ", ".join(rig["extra"][:6])))
+            arm = build_armature(exp["name"] + "_Armature", rig, opt.scale)
+            created.append(arm)
+            if md["bones"] is not None:
+                # bone indices refer to the MESH skeleton; vertex groups are named by bone
+                m2r = rig.get("mesh_to_rig")
+                wn = [rig["names"][j] for j in m2r] if m2r else skel["names"]
+                apply_weights(obj, wn, md["bones"], md["weights"])
+            else:
+                report({'WARNING'}, "%s: skin weights not found (armature only)" % exp["name"])
+            obj.parent = arm
+            mod = obj.modifiers.new("Armature", 'ARMATURE')
+            mod.object = arm
+    return created
+
+
+# ==========================================================================
 # Operator
 # ==========================================================================
 class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
@@ -2155,7 +2607,7 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
     bl_options = {'REGISTER', 'UNDO'}
 
     filename_ext = ".uasset"
-    filter_glob: StringProperty(default="*.uasset", options={'HIDDEN'})
+    filter_glob: StringProperty(default="*.uasset;*.umap", options={'HIDDEN'})
 
     scale: FloatProperty(name="Scale", default=0.01, min=0.0001, max=100.0,
                          description="UE units are cm; 0.01 gives metres")
@@ -2178,6 +2630,21 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         name="Texture Folder", subtype='DIR_PATH', default="",
         description="Folder with textures exported to PNG/TGA/DDS (e.g. FModel export). "
                     "Searched recursively by texture name")
+    import_level_meshes: BoolProperty(
+        name="Level: Import Meshes", default=True,
+        description="When importing a .umap, also import the StaticMesh/SkeletalMesh assets its actors use "
+                    "(found under the Content folder) and place them. Off = lights and volumes only")
+    set_world: BoolProperty(
+        name="Level: Sky Light to World", default=True,
+        description="When importing a .umap, set the world background colour from the Sky Light")
+    light_scale: FloatProperty(
+        name="Level: Light Strength", default=1.0, min=0.0, max=1000.0,
+        description="Multiplier on the converted light energy. Unreal exposure is automatic, so light "
+                    "units only map approximately; adjust to taste")
+    max_instances: IntProperty(
+        name="Level: Max Instances", default=5000, min=0, max=1000000,
+        description="Per instanced/foliage component, create at most this many mesh instances (each is a lightweight "
+                    "object sharing the mesh data)")
     dump_info: BoolProperty(name="Print package info to console", default=True)
 
     def execute(self, context):
@@ -2195,76 +2662,48 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
 
         ctx = Ctx(self.filepath, self.content_root, self.texture_dir)
         ctx.flip_green = self.flip_normal_green
+
+        classes = {pkg.class_name(e) for e in pkg.exports}
+        if "MapBuildDataRegistry" in classes:
+            self.report({'WARNING'}, "This is a map's BuiltData package: it only holds baked lighting "
+                                     "(lightmaps, shadow maps, probes), which has no Blender equivalent. "
+                                     "Import the .umap instead.")
+            return {'CANCELLED'}
+        if "Level" in classes and "World" in classes:
+            n = build_level(ctx, pkg, self, self.report,
+                            lambda c, p, e, k: import_mesh_export(c, p, e, k, self, self.report))
+            if n == 0:
+                return {'CANCELLED'}
+            self._report_ctx(ctx)
+            self.report({'INFO'}, "Imported level: %d object(s)" % n)
+            return {'FINISHED'}
+
         count = 0
         for exp in pkg.exports:
             cls = pkg.class_name(exp)
             if cls not in ("StaticMesh", "SkeletalMesh"):
                 continue
-            skeletal = cls == "SkeletalMesh"
-            try:
-                md = extract_mesh(pkg, exp, skeletal)
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                self.report({'WARNING'}, "%s: parse error: %s" % (exp["name"], e))
-                continue
-            if md is None:
-                self.report({'WARNING'},
-                            "%s (%s): no inline geometry found (maybe streamed in .ubulk)" % (exp["name"], cls))
-                continue
+            if import_mesh_export(ctx, pkg, exp, cls, self, self.report):
+                count += 1
 
-            bl_mats = []
-            if self.import_materials and md["slots"]:
-                bl_mats = materials_for_slots(ctx, pkg, md["slots"])
-            elif self.import_materials:
-                self.report({'INFO'}, "%s: material slots not located" % exp["name"])
-
-            obj = build_object(exp["name"], md, self.scale, self.use_normals, bl_mats)
-
-            if skeletal and self.import_skeleton:
-                skel = md["skeleton"]
-                if skel is None:
-                    self.report({'WARNING'}, "%s: reference skeleton not found" % exp["name"])
-                else:
-                    rig = skel
-                    if self.use_skeleton_asset:
-                        asset = ctx.load_skeleton_asset(md["skeleton_ref"])
-                        if asset is None:
-                            self.report({'INFO'}, "%s: Skeleton asset not found, using the mesh's own bones"
-                                        % exp["name"])
-                        else:
-                            rig = merge_skeletons(skel, asset)
-                            if rig["extra"]:
-                                self.report({'INFO'}, "%s: %d mesh bone(s) not in the Skeleton asset were added: %s"
-                                            % (exp["name"], len(rig["extra"]), ", ".join(rig["extra"][:6])))
-                    arm = build_armature(exp["name"] + "_Armature", rig, self.scale)
-                    if md["bones"] is not None:
-                        # bone indices refer to the MESH skeleton; vertex groups are named by bone
-                        m2r = rig.get("mesh_to_rig")
-                        wn = [rig["names"][j] for j in m2r] if m2r else skel["names"]
-                        apply_weights(obj, wn, md["bones"], md["weights"])
-                    else:
-                        self.report({'WARNING'}, "%s: skin weights not found (armature only)" % exp["name"])
-                    obj.parent = arm
-                    mod = obj.modifiers.new("Armature", 'ARMATURE')
-                    mod.object = arm
-            count += 1
-
-        if ctx.missing_parents:
-            self.report({'INFO'}, "Parent material(s) not found, switch defaults assumed: %s"
-                        % ", ".join(sorted(ctx.missing_parents)))
-        if ctx.missing_textures:
-            self.report({'INFO'}, "%d texture(s) not found on disk (placeholders created): %s" % (
-                len(ctx.missing_textures), ", ".join(sorted(ctx.missing_textures)[:6])))
+        self._report_ctx(ctx)
         if count == 0:
             self.report({'WARNING'}, "No meshes imported. See console for package contents.")
             return {'CANCELLED'}
         self.report({'INFO'}, "Imported %d mesh(es)" % count)
         return {'FINISHED'}
 
+    def _report_ctx(self, ctx):
+        if ctx.missing_parents:
+            self.report({'INFO'}, "Parent material(s) not found, switch defaults assumed: %s"
+                        % ", ".join(sorted(ctx.missing_parents)))
+        if ctx.missing_textures:
+            self.report({'INFO'}, "%d texture(s) not found on disk (placeholders created): %s" % (
+                len(ctx.missing_textures), ", ".join(sorted(ctx.missing_textures)[:6])))
+
 
 def menu_func(self, context):
-    self.layout.operator(IMPORT_OT_uasset.bl_idname, text="Unreal Asset (.uasset, UE 4.23)")
+    self.layout.operator(IMPORT_OT_uasset.bl_idname, text="Unreal Asset / Map (.uasset, .umap, UE 4.23)")
 
 
 def register():
