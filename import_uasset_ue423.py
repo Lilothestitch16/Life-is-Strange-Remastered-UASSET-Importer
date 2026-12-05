@@ -1896,6 +1896,43 @@ def _skin_fill(img):
         return 0.0, (0.21, 0.07, 0.04)
 
 
+def _dilate_atlas(img, passes=10):
+    """Copy of an atlas texture whose unpainted (black / dark-fringe) texels take the colour of the nearest painted
+    ones, like the padding a texture baker adds. Without it bilinear filtering draws dark lines along UV island
+    edges (hand seams, finger tips)."""
+    try:
+        w, h = img.size[0], img.size[1]
+        a = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(a)
+        a = a.reshape(h, w, 4)
+        painted = a[:, :, :3].max(axis=2) > 0.12
+        er = painted.copy()                       # erode one texel: edge texels are blended with the black background
+        er[1:] &= painted[:-1]; er[:-1] &= painted[1:]; er[:, 1:] &= painted[:, :-1]; er[:, :-1] &= painted[:, 1:]
+        painted = er
+        rgb = a[:, :, :3].copy()
+        rgb[~painted] = 0.0
+        for _ in range(passes):
+            wgt = painted.astype(np.float32)
+            acc = np.zeros_like(rgb)
+            cnt = np.zeros(wgt.shape, np.float32)
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                acc += np.roll(rgb * wgt[:, :, None], (dy, dx), (0, 1))
+                cnt += np.roll(wgt, (dy, dx), (0, 1))
+            grow = (~painted) & (cnt > 0)
+            rgb[grow] = acc[grow] / cnt[grow][:, None]
+            painted = painted | grow
+        out = a.copy()
+        out[:, :, :3] = np.where(painted[:, :, None], rgb, a[:, :, :3])
+        new = bpy.data.images.new(img.name + "_padded", w, h, alpha=False)
+        new.pixels.foreach_set(out.ravel())
+        new.colorspace_settings.name = img.colorspace_settings.name
+        new.pack()
+        return new
+    except Exception as e:
+        print("[uasset] atlas padding failed:", e)
+        return None
+
+
 def build_skin_material(ctx, mat, params):
     """MM_Skin / MM_SkinWithWrinkles_Hero, MSM_PreintegratedSkin (skin, head, teeth)."""
     nt = mat.node_tree
@@ -1909,6 +1946,9 @@ def build_skin_material(ctx, mat, params):
     if base is not None and hasattr(base, "node") and base.node.image is not None:
         blk, fill = _skin_fill(base.node.image)
         if 0.08 < blk < 0.9:                  # an atlas with an unpainted black background: fill those texels
+            pad = _dilate_atlas(base.node.image)
+            if pad is not None:
+                base.node.image = pad
             r_, g_, b_ = _nsep(nt, base, (-560, 560))
             mxv = _nmath(nt, 'MAXIMUM', _nmath(nt, 'MAXIMUM', r_, g_, loc=(-420, 560)), b_, loc=(-280, 560))
             painted = _nmath(nt, 'MULTIPLY', _nmath(nt, 'SUBTRACT', mxv, 0.01, loc=(-140, 560)), 60.0,
