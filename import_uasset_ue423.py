@@ -2027,7 +2027,24 @@ _FAMILY_BY_ROOT = {"mm_eye": "eye", "mm_hair": "hair", "mm_skin": "skin", "mm_sk
                    "mm_eyelash": "eyelash", "mm_eyeshadow": "eyeshadow", "mm_translucent_eyeglass": "glass"}
 
 
+def build_unlit_material(ctx, mat, params):
+    """MSM_Unlit base Materials with no texture inputs (CH_NPC_Void): the whole look is the Emissive Color
+    constant. The constant is stripped from the cooked file, so the 'void' colour is taken as black."""
+    nt = mat.node_tree
+    nt.nodes.clear()
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    out.location = (250, 0)
+    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    if params.get("twosided") is not None:
+        mat.use_backface_culling = not params["twosided"]
+    return mat
+
+
 def material_family(params):
+    if params.get("shading") == "MSM_Unlit" and not params.get("tex") and params.get("blend") != "BLEND_Additive":
+        return "unlit"
     if "Iris Base Color Map" in params["tex"]:
         return "eye"
     root = (params.get("root") or "").lower()
@@ -2048,7 +2065,8 @@ def build_material(ctx, name, params):
         return mat
     builder = {"eye": build_eye_material, "hair": build_hair_material, "skin": build_skin_material,
                "cloth": build_cloth_material, "eyelash": build_eyelash_material,
-               "eyeshadow": build_eyeshadow_material, "glass": build_glass_material}.get(material_family(params))
+               "eyeshadow": build_eyeshadow_material, "glass": build_glass_material,
+               "unlit": build_unlit_material}.get(material_family(params))
     if builder is not None:
         try:
             built = builder(ctx, mat, params)
