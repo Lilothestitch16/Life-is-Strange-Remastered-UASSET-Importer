@@ -1060,8 +1060,12 @@ class Ctx:
         if content_root and os.path.isdir(content_root):
             self.roots.append(content_root)
         d = os.path.dirname(os.path.abspath(mesh_path))
+        self.mesh_dir = None
+        self._name_index = None
         while True:
             self.roots.append(d)
+            if self.mesh_dir is None:
+                self.mesh_dir = d
             nd = os.path.dirname(d)
             if nd == d:
                 break
@@ -1072,6 +1076,7 @@ class Ctx:
         self.mat_cache = {}
         self.missing_textures = set()
         self.missing_parents = set()
+        self.substituted = set()
         self.flip_green = True
 
     @staticmethod
@@ -1088,7 +1093,25 @@ class Ctx:
             p = os.path.join(root, *rel) + ".uasset"
             if os.path.exists(p):
                 return p
-        return None
+        return self._find_by_name(rel[-1])
+
+    def _find_by_name(self, name):
+        """Fallback when the asset isn't at its game path (files dumped into another folder,
+        e.g. textures in Tex/Max01 instead of Tex/MaxBra01): match the file name under the
+        Content folder / the mesh's folder."""
+        if self._name_index is None:
+            idx = {}
+            seen = 0
+            for base in [r for r in (self.roots[0] if self.roots else None, self.mesh_dir) if r]:
+                for dp, _dn, fns in os.walk(base):
+                    for fn in fns:
+                        if fn.lower().endswith(".uasset"):
+                            idx.setdefault(fn[:-7].lower(), os.path.join(dp, fn))
+                    seen += len(fns)
+                    if seen > 200000:
+                        break
+            self._name_index = idx
+        return self._name_index.get(name.lower())
 
     def load_package(self, path):
         if path not in self.pkg_cache:
@@ -1115,6 +1138,16 @@ class Ctx:
 
     def material_params(self, pkgpath, objname=None, depth=0):
         path = self.find_package_file(pkgpath)
+        if not path and depth == 0:
+            # Outfit variants (MI_MaxBra01_Body) usually reuse the base character's material
+            # (MI_Max01_Body); fall back to it when the variant file isn't in the Content folder.
+            head, _, leaf = pkgpath.rpartition("/")
+            alt = re.sub(r"(?i)(?<=[a-z])(Bra|Underwear|Towel|Pajamas?|Pyjamas?)(?=\d)", "", leaf)
+            if alt != leaf:
+                path = self.find_package_file(head + "/" + alt)
+                if path:
+                    self.substituted.add("%s -> %s" % (leaf, alt))
+                    objname = alt
         if not path:
             return None
         pkg = self.load_package(path)
@@ -1703,8 +1736,10 @@ def build_skin_material(ctx, mat, params):
         if "Base Color Saturation" in params["scalar"]:
             hs = nt.nodes.new("ShaderNodeHueSaturation")
             hs.location = (0, 500)
-            _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Base Color Saturation",
-                                                       params["scalar"]["Base Color Saturation"], (-200, 650)))
+            # the parameter is a desaturation amount: 0 (as on MI_MaxBra01_Skin, whose skin is coloured
+            # in-game) leaves the colour untouched, 1 would be fully grey
+            sat = max(0.0, 1.0 - params["scalar"]["Base Color Saturation"])
+            _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Saturation (1 - Desaturation)", sat, (-200, 650)))
             nt.links.new(base, hs.inputs["Color"])
             base = hs.outputs["Color"]
     if _sw(params, "Use AO Map", False):
@@ -2694,6 +2729,9 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         return {'FINISHED'}
 
     def _report_ctx(self, ctx):
+        if ctx.substituted:
+            self.report({'INFO'}, "Material file(s) not found, base-character material used instead: %s"
+                        % ", ".join(sorted(ctx.substituted)))
         if ctx.missing_parents:
             self.report({'INFO'}, "Parent material(s) not found, switch defaults assumed: %s"
                         % ", ".join(sorted(ctx.missing_parents)))
