@@ -1143,6 +1143,7 @@ class Ctx:
         self.mat_cache = {}
         self.missing_textures = set()
         self.missing_parents = set()
+        self.missing_materials = set()
         self.substituted = set()
         self.export_dir = ""
         self.export_format = "PNG"
@@ -1218,6 +1219,18 @@ class Ctx:
                 if path:
                     self.substituted.add("%s -> %s" % (leaf, alt))
                     objname = alt
+        if not path and depth == 0:
+            # Some meshes reference MT_M_<Name> / MT_<Name> materials; the matching instance is usually MI_<Name>
+            head, _, leaf = pkgpath.rpartition("/")
+            m_ = re.match(r"(?i)^MT_(?:M_)?(.+)$", leaf)
+            if m_:
+                cands = ["MI_" + m_.group(1), "MI_" + re.sub(r"(?i)wheelchair", "Wheelchair", m_.group(1))]
+                for alt in cands:
+                    path = self.find_package_file(head + "/" + alt)
+                    if path:
+                        self.substituted.add("%s -> %s" % (leaf, alt))
+                        objname = alt
+                        break
         if not path:
             return None
         pkg = self.load_package(path)
@@ -1740,6 +1753,67 @@ def _lookup(params):
         table = {k.strip().lower(): v for k, v in params["tex"].items()}
         return next((table[n.lower()] for n in names if n.lower() in table), None)
     return S, V, T
+
+
+def build_legacy_npc_material(ctx, mat, params):
+    """EP1-era NPC shaders (Simple_CH_NPC_Body_Cubemap / _Head_Cubemap, MSM_Cloth) used by e.g. the
+    wheelchair / bed Chloe meshes. Parameters: Diffusemap (colour), NormalMap+Roughness (normal),
+    RoughnessMap, SpecularColorMap, 'RGB Mask_...' (names list the R,G,B channels: B = skin, G = emissive on
+    the body), Specular Multiplier, SSS Color (head). The parent graph isn't available; this is a mapping."""
+    nt = mat.node_tree
+    bsdf = _new_bsdf(nt)
+    S, V, T = _lookup(params)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-1000, 200)
+    uv = tc.outputs["UV"]
+    base = _nimage(nt, ctx, T("Diffusemap"), False, uv, (-700, 500))
+    if base is not None:
+        nt.links.new(base, bsdf.inputs["Base Color"])
+    else:
+        bsdf.inputs["Base Color"].default_value = (0.55, 0.45, 0.4, 1.0)
+    rough = _nimage(nt, ctx, T("RoughnessMap"), True, uv, (-700, 150))
+    if rough is not None:
+        r, _g, _b = _nsep(nt, rough, (-420, 150))
+        nt.links.new(r, bsdf.inputs["Roughness"])
+    else:
+        bsdf.inputs["Roughness"].default_value = 0.6
+    nrm = _nimage(nt, ctx, T("NormalMap+Roughness"), True, uv, (-700, -250))
+    if nrm is not None:
+        _nnormal(nt, ctx, nrm, 1.0, bsdf, (-300, -250))
+    spec = _bsdf_in(bsdf, "Specular", "Specular IOR Level")
+    sm = S("Specular Multiplier", 1.0)
+    smap = _nimage(nt, ctx, T("SpecularColorMap"), True, uv, (-700, -600))
+    if spec is not None:
+        if smap is not None:
+            sr, _sg, _sb = _nsep(nt, smap, (-420, -600))
+            nt.links.new(_nmath(nt, 'MULTIPLY', sr, 0.5 * sm, clamp=True, loc=(-200, -600)), spec)
+        else:
+            spec.default_value = min(0.5 * sm, 1.0)
+    mask_key = next((k for k in params["tex"] if k.lower().startswith("rgb mask")), None)
+    mask = _nimage(nt, ctx, params["tex"].get(mask_key), True, uv, (-700, -950)) if mask_key else None
+    sss_col = V("SSS Color", None)
+    if sss_col is not None:                      # head: skin mask (B) drives a little subsurface
+        sw = _bsdf_in(bsdf, "Subsurface", "Subsurface Weight")
+        sc = _bsdf_in(bsdf, "Subsurface Color")
+        rad = _bsdf_in(bsdf, "Subsurface Radius")
+        if sc is not None:
+            sc.default_value = (sss_col[0], sss_col[1], sss_col[2], 1.0)
+        if rad is not None:
+            rad.default_value = (sss_col[0], sss_col[1], sss_col[2])
+        if sw is not None:
+            if mask is not None:
+                _mr, _mg, mb = _nsep(nt, mask, (-420, -950))
+                nt.links.new(_nmath(nt, 'MULTIPLY', mb, 0.1, loc=(-200, -950)), sw)
+            else:
+                sw.default_value = 0.05
+    elif mask is not None:                       # body: G = emissive mask (tubing lights etc.), B = skin
+        _mr, mg, _mb = _nsep(nt, mask, (-420, -950))
+        em = _bsdf_in(bsdf, "Emission Strength")
+        ec = _bsdf_in(bsdf, "Emission Color", "Emission")
+        if em is not None and ec is not None and base is not None:
+            nt.links.new(base, ec)
+            nt.links.new(_nmath(nt, 'MULTIPLY', mg, 0.5, loc=(-200, -950)), em)
+    return mat
 
 
 def build_cloth_material(ctx, mat, params):
@@ -2633,6 +2707,9 @@ def build_unlit_material(ctx, mat, params):
 
 
 def material_family(params):
+    if any(k.lower() == "diffusemap" for k in params["tex"]) and \
+            (params.get("root") or "").lower().startswith("simple_ch_npc"):
+        return "legacy_npc"
     if params.get("shading") == "MSM_Unlit" and not params.get("tex") and params.get("blend") != "BLEND_Additive":
         return "unlit"
     if "Iris Base Color Map" in params["tex"]:
@@ -2653,7 +2730,7 @@ def build_material(ctx, name, params):
         return mat
     if not params:
         return mat
-    builder = {"eye": build_eye_material, "hair": build_hair_material, "skin": build_skin_material,
+    builder = {"legacy_npc": build_legacy_npc_material, "eye": build_eye_material, "hair": build_hair_material, "skin": build_skin_material,
                "cloth": build_cloth_material, "eyelash": build_eyelash_material,
                "eyeshadow": build_eyeshadow_material, "glass": build_glass_material,
                "unlit": build_unlit_material}.get(material_family(params))
@@ -2764,6 +2841,8 @@ def materials_for_slots(ctx, pkg, slots, opt=None):
                     params = ctx.material_params(res["package"], res["name"])
                 except Exception as e:
                     print("[uasset] material %s: %s" % (name, e))
+            if params is None:
+                ctx.missing_materials.add(name)
             ctx.mat_cache[key] = build_material(ctx, name, params)
         result.append(ctx.mat_cache[key])
     return result
@@ -3551,6 +3630,9 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         if ctx.substituted:
             self.report({'INFO'}, "Material file(s) not found, base-character material used instead: %s"
                         % ", ".join(sorted(ctx.substituted)))
+        if ctx.missing_materials:
+            self.report({'WARNING'}, "Material file(s) not found, plain grey/white material used - add the .uasset "
+                        "(and its textures) to the Content folder: %s" % ", ".join(sorted(ctx.missing_materials)))
         if ctx.missing_parents:
             self.report({'INFO'}, "Parent material(s) not found, switch defaults assumed: %s"
                         % ", ".join(sorted(ctx.missing_parents)))
