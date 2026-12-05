@@ -63,7 +63,17 @@ Levels that stream in other maps (e.g. `E1_1A` → `E1_1A_AMB`, `_BackgroundC`, 
 | Level: Sky Light to World | on | World background from the Sky Light |
 | Level: Light Strength | 1.0 | Multiplier on converted light energy (UE exposure is automatic, so tweak by eye) |
 | Level: Max Instances | 5000 | Cap per instanced component |
+| Export Textures | off | Also write every texture decoded from a `.uasset` to image files |
+| Format | PNG | Export format: PNG, TGA or DDS |
+| Export Folder | – | Destination; empty = `Textures_Exported` next to the imported file |
 | Print package info to console | on | Debug dump |
+
+## Converting textures (PNG / TGA / DDS)
+
+- **Standalone:** select one or more `Texture2D` `.uasset` files (multi-select works), tick **Export Textures**, pick a format and import. Each texture is converted and also loaded into Blender.
+- **While importing meshes/levels:** with **Export Textures** on, every texture the materials decode from a `.uasset` is also written to the export folder.
+- **PNG** is lossless; **TGA** is uncompressed 32-bit (top-left origin); **DDS** keeps the game's original DXT1/DXT3/DXT5/BC5 blocks (largest mip only, no mip chain) and falls back to uncompressed BGRA for other formats.
+- BC5 normal maps are written with Z reconstructed for PNG/TGA; DDS keeps the raw two-channel data. Supported source formats: DXT1/3/5, BC5, B8G8R8A8, G8 (others are skipped with a console message).
 
 ## Materials
 

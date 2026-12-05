@@ -14,11 +14,13 @@ import math
 import os
 import re
 import struct
+import zlib
 
 import numpy as np
 
 import bpy
-from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty,
+                       StringProperty)
 from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix, Quaternion, Vector
 
@@ -971,7 +973,7 @@ def decode_pixels(fmt, w, h, data):
     return None
 
 
-def decode_texture_package(pkg, path):
+def decode_texture_package(pkg, path, with_raw=False):
     """Decode the largest available mip of the Texture2D in `pkg` -> (w, h, rgba uint8) or None.
     Mip payloads can be inline, in a sibling .ubulk, or (merged single-file packages) appended
     after the last export with offsets relative to the start of that region."""
@@ -1023,8 +1025,73 @@ def decode_texture_package(pkg, path):
             except ValueError:
                 px = None
             if px is not None:
+                if with_raw:
+                    return w, h, np.ascontiguousarray(px), fmt, bytes(data)
                 return w, h, np.ascontiguousarray(px)
     return None
+
+
+# ==========================================================================
+# Texture export (PNG / TGA / DDS) - pure Python, no dependency on Blender's image writer
+# ==========================================================================
+TEXTURE_FORMATS = (("PNG", "PNG", "Lossless, widely supported"),
+                   ("TGA", "TGA", "Uncompressed 32-bit, top-left origin"),
+                   ("DDS", "DDS", "Keeps the game's DXT1/DXT3/DXT5/BC5 blocks when possible, else uncompressed BGRA"))
+
+
+def write_png(path, rgba):
+    h, w = rgba.shape[:2]
+    raw = np.concatenate([np.zeros((h, 1), np.uint8), rgba.reshape(h, w * 4)], axis=1).tobytes()
+
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def write_tga(path, rgba):
+    h, w = rgba.shape[:2]
+    head = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 32, 8 | 0x20)   # top-left origin
+    with open(path, "wb") as f:
+        f.write(head + np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]]).tobytes())
+
+
+def write_dds(path, w, h, rgba, fmt=None, raw=None):
+    """Legacy-header DDS. DXT1/3/5 and BC5 keep their original blocks (top mip); anything else is BGRA8."""
+    four = {"PF_DXT1": b"DXT1", "PF_DXT3": b"DXT3", "PF_DXT5": b"DXT5", "PF_BC5": b"ATI2"}.get(fmt)
+    flags = 0x1 | 0x2 | 0x4 | 0x1000                     # CAPS | HEIGHT | WIDTH | PIXELFORMAT
+    if four and raw:
+        bx, by = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
+        size = bx * by * (8 if four == b"DXT1" else 16)
+        body = raw[:size]
+        pf = struct.pack("<II4sIIIII", 32, 0x4, four, 0, 0, 0, 0, 0)
+        flags |= 0x80000                                   # LINEARSIZE
+        pitch = size
+    else:
+        body = np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]]).tobytes()
+        pf = struct.pack("<IIIIIIII", 32, 0x41, 0, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+        flags |= 0x8                                       # PITCH
+        pitch = w * 4
+    header = struct.pack("<4sIIIIIII44s", b"DDS ", 124, flags, h, w, pitch, 0, 1, b"\0" * 44) + pf \
+        + struct.pack("<IIIII", 0x1000, 0, 0, 0, 0)
+    with open(path, "wb") as f:
+        f.write(header + body)
+
+
+def export_texture_file(out_dir, name, res, fmt):
+    """res = decode_texture_package(..., with_raw=True) result. Returns the written path."""
+    w, h, rgba, pf, raw = res
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, name + "." + fmt.lower())
+    if fmt == "PNG":
+        write_png(path, rgba)
+    elif fmt == "TGA":
+        write_tga(path, rgba)
+    else:
+        write_dds(path, w, h, rgba, pf, raw)
+    return path
 
 
 # ==========================================================================
@@ -1077,6 +1144,9 @@ class Ctx:
         self.missing_textures = set()
         self.missing_parents = set()
         self.substituted = set()
+        self.export_dir = ""
+        self.export_format = "PNG"
+        self.exported = {}
         self.flip_green = True
 
     @staticmethod
@@ -1305,13 +1375,15 @@ class Ctx:
         if not pkg:
             return None
         try:
-            res = decode_texture_package(pkg, f)
+            res = decode_texture_package(pkg, f, with_raw=True)
         except Exception as e:
             print("[uasset] texture %s: %s" % (tname, e))
             return None
         if res is None:
             return None
-        w, h, rgba = res
+        if self.export_dir:
+            self.export_texture(tname, res)
+        w, h, rgba = res[:3]
         img = bpy.data.images.new(tname, w, h, alpha=True)
         img.pixels.foreach_set((rgba[::-1].astype(np.float32) / 255.0).ravel())
         img.update()
@@ -1320,6 +1392,14 @@ class Ctx:
         except Exception:
             pass
         return img
+
+    def export_texture(self, tname, res):
+        if tname in self.exported:
+            return
+        try:
+            self.exported[tname] = export_texture_file(self.export_dir, tname, res, self.export_format)
+        except Exception as e:
+            print("[uasset] could not export texture %s: %s" % (tname, e))
 
     def texture_flags(self, tpkg):
         """(sRGB, compression) as stored on the Texture2D asset. sRGB defaults to True when absent."""
@@ -2680,23 +2760,46 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         name="Level: Max Instances", default=5000, min=0, max=1000000,
         description="Per instanced/foliage component, create at most this many mesh instances (each is a lightweight "
                     "object sharing the mesh data)")
+    export_textures: BoolProperty(
+        name="Export Textures", default=False,
+        description="Also write every texture decoded from a .uasset to image files (choose the format below). "
+                    "Importing a Texture2D .uasset on its own just converts it")
+    texture_format: EnumProperty(name="Format", items=TEXTURE_FORMATS, default="PNG")
+    export_dir: StringProperty(
+        name="Export Folder", subtype='DIR_PATH', default="",
+        description="Where converted textures go. Empty = a 'Textures_Exported' folder next to the imported file")
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
     dump_info: BoolProperty(name="Print package info to console", default=True)
 
     def execute(self, context):
+        paths = [os.path.join(self.directory, f.name) for f in self.files] if self.files and self.directory \
+            else [self.filepath]
+        done = False
+        for pth in paths:
+            if self._import_one(context, pth) == {'FINISHED'}:
+                done = True
+        return {'FINISHED'} if done else {'CANCELLED'}
+
+    def _import_one(self, context, filepath):
         try:
-            pkg = Package(self.filepath)
+            pkg = Package(filepath)
         except Exception as e:
             self.report({'ERROR'}, "Failed to parse package: %s" % e)
             return {'CANCELLED'}
 
         if self.dump_info:
             print("[uasset] %s  UE4 ver=%d  names=%d exports=%d imports=%d" % (
-                self.filepath, pkg.ue4_ver, len(pkg.names), len(pkg.exports), len(pkg.imports)))
+                filepath, pkg.ue4_ver, len(pkg.names), len(pkg.exports), len(pkg.imports)))
             for e in pkg.exports:
                 print("   export: %-40s class=%-24s size=%d" % (e["name"], pkg.class_name(e), e["size"]))
 
-        ctx = Ctx(self.filepath, self.content_root, self.texture_dir)
+        ctx = Ctx(filepath, self.content_root, self.texture_dir)
         ctx.flip_green = self.flip_normal_green
+        if self.export_textures:
+            ctx.export_dir = self.export_dir or os.path.join(os.path.dirname(os.path.abspath(filepath)),
+                                                             "Textures_Exported")
+            ctx.export_format = self.texture_format
 
         classes = {pkg.class_name(e) for e in pkg.exports}
         if "MapBuildDataRegistry" in classes:
@@ -2713,6 +2816,9 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
             self.report({'INFO'}, "Imported level: %d object(s)" % n)
             return {'FINISHED'}
 
+        if "Texture2D" in classes and not classes & {"StaticMesh", "SkeletalMesh"}:
+            return self._convert_texture(pkg, filepath)
+
         count = 0
         for exp in pkg.exports:
             cls = pkg.class_name(exp)
@@ -2728,6 +2834,25 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         self.report({'INFO'}, "Imported %d mesh(es)" % count)
         return {'FINISHED'}
 
+    def _convert_texture(self, pkg, filepath):
+        """A lone Texture2D .uasset: decode it, write it in the chosen format and load it into Blender."""
+        name = os.path.splitext(os.path.basename(filepath))[0]
+        out = self.export_dir or os.path.join(os.path.dirname(os.path.abspath(filepath)), "Textures_Exported")
+        try:
+            res = decode_texture_package(pkg, filepath, with_raw=True)
+            if res is None:
+                raise ValueError("unsupported pixel format or no readable mip")
+            path = export_texture_file(out, name, res, self.texture_format)
+        except Exception as e:
+            self.report({'ERROR'}, "%s: %s" % (name, e))
+            return {'CANCELLED'}
+        try:
+            bpy.data.images.load(path, check_existing=True)
+        except Exception:
+            pass
+        self.report({'INFO'}, "Texture %s (%dx%d %s) -> %s" % (name, res[0], res[1], res[3][3:], path))
+        return {'FINISHED'}
+
     def _report_ctx(self, ctx):
         if ctx.substituted:
             self.report({'INFO'}, "Material file(s) not found, base-character material used instead: %s"
@@ -2735,6 +2860,9 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         if ctx.missing_parents:
             self.report({'INFO'}, "Parent material(s) not found, switch defaults assumed: %s"
                         % ", ".join(sorted(ctx.missing_parents)))
+        if ctx.exported:
+            self.report({'INFO'}, "Exported %d texture(s) as %s to %s" % (
+                len(ctx.exported), ctx.export_format, ctx.export_dir))
         if ctx.missing_textures:
             self.report({'INFO'}, "%d texture(s) not found on disk (placeholders created): %s" % (
                 len(ctx.missing_textures), ", ".join(sorted(ctx.missing_textures)[:6])))
