@@ -2028,15 +2028,21 @@ _FAMILY_BY_ROOT = {"mm_eye": "eye", "mm_hair": "hair", "mm_skin": "skin", "mm_sk
 
 
 def build_unlit_material(ctx, mat, params):
-    """MSM_Unlit base Materials with no texture inputs (CH_NPC_Void): the whole look is the Emissive Color
-    constant. The constant is stripped from the cooked file, so the 'void' colour is taken as black."""
+    """Texture-less MSM_Unlit base Materials (CH_NPC_Void): used to blank out geometry the scene doesn't
+    show (e.g. the bag on CH_S_MaxDarkRoom01), so it is built as a fully transparent surface. The cooked
+    file doesn't keep the Emissive Color constant, so a visible colour can't be recovered anyway."""
     nt = mat.node_tree
     nt.nodes.clear()
-    em = nt.nodes.new("ShaderNodeEmission")
-    em.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    tr = nt.nodes.new("ShaderNodeBsdfTransparent")
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     out.location = (250, 0)
-    nt.links.new(em.outputs["Emission"], out.inputs["Surface"])
+    nt.links.new(tr.outputs["BSDF"], out.inputs["Surface"])
+    mat["ue_void_material"] = True
+    for attr, val in (("surface_render_method", "BLENDED"), ("blend_method", "BLEND"), ("shadow_method", "NONE")):
+        try:
+            setattr(mat, attr, val)
+        except Exception:
+            pass
     if params.get("twosided") is not None:
         mat.use_backface_culling = not params["twosided"]
     return mat
