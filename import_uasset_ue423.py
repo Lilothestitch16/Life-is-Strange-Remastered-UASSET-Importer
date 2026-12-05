@@ -2416,13 +2416,16 @@ def build_hair_material(ctx, mat, params):
         nt.links.new(uv, sepxyz.inputs[0])
         base = _nmix(nt, sepxyz.outputs["Y"], _nrgb(nt, "Root Color Tint", root[:3], (-800, -150)),
                      _nrgb(nt, "Tip Color Tint", tip[:3], (-800, -250)), (-500, 0))
+    # Desat (0.01) alone cannot explain the game's muted look: the cooked hair maps are strongly saturated
+    # (Chloe child 190,115,57) but appear brown in game. Empirical calibration, editable on the
+    # "Hair Saturation / Hair Value" node: saturation x0.92 (linear HSV, about x0.72 as seen), value x0.88.
     desat = S("Desat", 0.0)
-    if desat > 0.0005:
-        hs = nt.nodes.new("ShaderNodeHueSaturation")
-        hs.location = (-100, 300)
-        _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Saturation (1 - Desat)", 1.0 - desat, (-300, 200)))
-        nt.links.new(base, hs.inputs["Color"])
-        base = hs.outputs["Color"]
+    hs = nt.nodes.new("ShaderNodeHueSaturation")
+    hs.label, hs.name, hs.location = "Hair Saturation / Value (calibrated)", "Hair Calibration", (-100, 300)
+    _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Saturation (1 - Desat) x 0.92", (1.0 - desat) * 0.92, (-300, 200)))
+    hs.inputs["Value"].default_value = 0.88
+    nt.links.new(base, hs.inputs["Color"])
+    base = hs.outputs["Color"]
     nt.links.new(base, bsdf.inputs["Base Color"])
 
     # Strand map (TX_DefaultHair_Strand_M): vertical streaks, mean 0.43. MM_Hair samples it per channel with its
@@ -2483,9 +2486,6 @@ def build_hair_material(ctx, mat, params):
         cw.default_value = min(w2 * 0.04, 1.0)     # was 0.25: far too glossy next to the game
         if cr is not None:
             cr.default_value = S("Second Specular Roughness", 0.38)
-    st = _bsdf_in(bsdf, "Specular Tint")          # warm highlights (the game's are golden, not the HDRI's cool grey)
-    if st is not None and getattr(st, "type", "") == 'RGBA':
-        st.default_value = (1.0, 0.82, 0.6, 1.0)
     # MSM_Hair: the specular lobe runs ALONG the strand (Tangent A = (0,1,0) -> the mesh's V direction, measured:
     # strands run along V in UV space). Blender's anisotropic tangent comes from the UV Tangent node (= U
     # direction), so the anisotropic rotation turns it 90 degrees onto V.
@@ -2516,9 +2516,9 @@ def build_hair_material(ctx, mat, params):
         else:
             shw.default_value = min(sc * 0.08, 0.5)
         if sht is not None and getattr(sht, "type", "") == 'RGBA':
-            sht.default_value = (1.0, 0.8, 0.55, 1.0)
+            sht.default_value = (1.0, 1.0, 1.0, 1.0)   # neutral: a warm tint made light hair far too orange
         elif sht is not None:
-            sht.default_value = 1.0
+            sht.default_value = 0.0
     return mat
 
 
