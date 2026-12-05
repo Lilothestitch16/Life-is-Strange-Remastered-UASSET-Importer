@@ -2852,6 +2852,20 @@ def materials_for_slots(ctx, pkg, slots, opt=None):
                 bag_done = True
                 res = {"package": bag[0], "name": bag[1]}
                 name = bag[1]
+        if res and "eyeshadow" in s["slot"].lower().replace("_", "") and "shadow" not in name.lower():
+            # Some meshes (CH_S_KateSuit01) list the eye-shadow slot with the *teeth* instance; the slot name says
+            # what it is. Prefer the character's own MI_*_EyeShadow, else the shared MM_EyeShadow.
+            alt = [("/Game/SirenBaseMaterials/Character/MM_EyeShadow", "MM_EyeShadow")]
+            head = res["package"].rpartition("/")[0] if res.get("package") else ""
+            alt.insert(0, (head + "/" + s["slot"], s["slot"]))
+            for pk, nm in alt:
+                if ctx.find_package_file(pk):
+                    ctx.substituted.add("%s slot: %s -> %s" % (s["slot"], name, nm))
+                    res, name = {"package": pk, "name": nm}, nm
+                    break
+            else:
+                name = "MM_EyeShadow"
+                res = {"package": "/Game/SirenBaseMaterials/Character/MM_EyeShadow", "name": "MM_EyeShadow"}
         key = (res["package"] if res else None, name)
         if key not in ctx.mat_cache:
             params = None
