@@ -2716,6 +2716,33 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report):
 # ==========================================================================
 # Operator
 # ==========================================================================
+class UASSET_AddonPreferences(bpy.types.AddonPreferences):
+    """Folders are remembered here: a folder picker cannot be opened from inside the import dialog
+    (Blender allows one file browser at a time), so the dialog fields are plain text and fall back to these."""
+    bl_idname = __name__
+
+    content_root: StringProperty(name="Content Folder", subtype='DIR_PATH',
+                                 description="Folder that /Game/ maps to (the 'Content' folder of the extracted game)")
+    texture_dir: StringProperty(name="Texture Folder", subtype='DIR_PATH',
+                                description="Folder with textures exported to PNG/TGA/DDS")
+    export_dir: StringProperty(name="Texture Export Folder", subtype='DIR_PATH',
+                               description="Default destination for converted textures")
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "content_root")
+        col.prop(self, "texture_dir")
+        col.prop(self, "export_dir")
+        col.label(text="Used when the matching field in the import dialog is left empty.")
+
+
+def _pref(context, name):
+    try:
+        return getattr(context.preferences.addons[__name__].preferences, name, "") or ""
+    except Exception:
+        return ""
+
+
 class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
     bl_idname = "import_scene.uasset_ue423"
     bl_label = "Import Unreal Asset (UE 4.23)"
@@ -2738,11 +2765,11 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         description="Unreal normal maps are DirectX-style; Blender expects OpenGL. Turn off if lighting "
                     "on the normal-mapped materials looks inverted")
     content_root: StringProperty(
-        name="Content Folder", subtype='DIR_PATH', default="",
+        name="Content Folder", default="",
         description="Folder that /Game/ maps to (the 'Content' folder of the extracted game). "
                     "Leave empty to auto-detect from the .uasset location")
     texture_dir: StringProperty(
-        name="Texture Folder", subtype='DIR_PATH', default="",
+        name="Texture Folder", default="",
         description="Folder with textures exported to PNG/TGA/DDS (e.g. FModel export). "
                     "Searched recursively by texture name")
     import_level_meshes: BoolProperty(
@@ -2766,7 +2793,7 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
                     "Importing a Texture2D .uasset on its own just converts it")
     texture_format: EnumProperty(name="Format", items=TEXTURE_FORMATS, default="PNG")
     export_dir: StringProperty(
-        name="Export Folder", subtype='DIR_PATH', default="",
+        name="Export Folder", default="",
         description="Where converted textures go. Empty = a 'Textures_Exported' folder next to the imported file")
     files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
     directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
@@ -2794,10 +2821,11 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
             for e in pkg.exports:
                 print("   export: %-40s class=%-24s size=%d" % (e["name"], pkg.class_name(e), e["size"]))
 
-        ctx = Ctx(filepath, self.content_root, self.texture_dir)
+        ctx = Ctx(filepath, bpy.path.abspath(self.content_root or _pref(context, "content_root")),
+                  bpy.path.abspath(self.texture_dir or _pref(context, "texture_dir")))
         ctx.flip_green = self.flip_normal_green
         if self.export_textures:
-            ctx.export_dir = self.export_dir or os.path.join(os.path.dirname(os.path.abspath(filepath)),
+            ctx.export_dir = bpy.path.abspath(self.export_dir or _pref(context, "export_dir")) or os.path.join(os.path.dirname(os.path.abspath(filepath)),
                                                              "Textures_Exported")
             ctx.export_format = self.texture_format
 
@@ -2817,7 +2845,7 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
             return {'FINISHED'}
 
         if "Texture2D" in classes and not classes & {"StaticMesh", "SkeletalMesh"}:
-            return self._convert_texture(pkg, filepath)
+            return self._convert_texture(context, pkg, filepath)
 
         count = 0
         for exp in pkg.exports:
@@ -2834,10 +2862,11 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         self.report({'INFO'}, "Imported %d mesh(es)" % count)
         return {'FINISHED'}
 
-    def _convert_texture(self, pkg, filepath):
+    def _convert_texture(self, context, pkg, filepath):
         """A lone Texture2D .uasset: decode it, write it in the chosen format and load it into Blender."""
         name = os.path.splitext(os.path.basename(filepath))[0]
-        out = self.export_dir or os.path.join(os.path.dirname(os.path.abspath(filepath)), "Textures_Exported")
+        out = bpy.path.abspath(self.export_dir or _pref(context, "export_dir")) or os.path.join(
+            os.path.dirname(os.path.abspath(filepath)), "Textures_Exported")
         try:
             res = decode_texture_package(pkg, filepath, with_raw=True)
             if res is None:
@@ -2873,6 +2902,7 @@ def menu_func(self, context):
 
 
 def register():
+    bpy.utils.register_class(UASSET_AddonPreferences)
     bpy.utils.register_class(IMPORT_OT_uasset)
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
 
@@ -2880,6 +2910,7 @@ def register():
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)
     bpy.utils.unregister_class(IMPORT_OT_uasset)
+    bpy.utils.unregister_class(UASSET_AddonPreferences)
 
 
 if __name__ == "__main__":

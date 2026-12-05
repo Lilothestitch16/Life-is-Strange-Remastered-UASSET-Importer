@@ -47,6 +47,10 @@ Select a `.umap`. The importer creates, grouped into collections:
 
 Levels that stream in other maps (e.g. `E1_1A` → `E1_1A_AMB`, `_BackgroundC`, `_FX` …) list those sublevels in the import report. Import each `.umap` separately.
 
+## Setting folders
+
+Blender can't open a folder browser from inside the import dialog (it shows *"Cannot activate a file selector dialog, one already open"*), so **Content Folder**, **Texture Folder** and **Export Folder** are plain text fields there: paste or type the path. To pick them with a folder browser and have them remembered, set them under **Edit → Preferences → Add-ons → (this add-on)**; the dialog fields fall back to those when left empty.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -57,7 +61,7 @@ Levels that stream in other maps (e.g. `E1_1A` → `E1_1A_AMB`, `_BackgroundC`, 
 | Import Materials | on | Rebuild materials |
 | Use Full Skeleton Asset | on | Build the armature from the shared Skeleton asset |
 | Flip Normal Green (DirectX) | on | UE normal maps are DirectX-style; Blender expects OpenGL. Turn off if lighting looks inverted |
-| Content Folder | – | Where `/Game/` lives |
+| Content Folder | – | Where `/Game/` lives (text field; falls back to the add-on preferences) |
 | Texture Folder | – | Exported images (PNG/TGA/DDS) |
 | Level: Import Meshes | on | Also import meshes the level uses |
 | Level: Sky Light to World | on | World background from the Sky Light |
