@@ -67,6 +67,7 @@ Blender can't open a folder browser from inside the import dialog (it shows *"Ca
 | Level: Sky Light to World | on | World background from the Sky Light |
 | Level: Light Strength | 1.0 | Multiplier on converted light energy (UE exposure is automatic, so tweak by eye) |
 | Level: Max Instances | 5000 | Cap per instanced component |
+| Bag On Void Slot | on | Meshes like `CH_S_MaxDarkRoom01` mark the bag with the blank-out material `CH_NPC_Void`; use the character's `MI_<name>_Bag_Inst` there if it's in the Content folder (otherwise the slot is transparent) |
 | Export Textures | off | Also write every texture decoded from a `.uasset` to image files |
 | Format | PNG | Export format: PNG, TGA or DDS |
 | Export Folder | – | Destination; empty = `Textures_Exported` next to the imported file |

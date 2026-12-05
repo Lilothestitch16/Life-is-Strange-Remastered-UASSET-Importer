@@ -2142,11 +2142,36 @@ def build_material(ctx, name, params):
     return mat
 
 
-def materials_for_slots(ctx, pkg, slots):
+def _bag_material_ref(ctx, pkg, slots):
+    """Character key (e.g. Max01) from the sibling MI_<key>_* materials -> (package path, name) of
+    MI_<key>_Bag_Inst if that file exists under the Content folder."""
+    for s in slots:
+        res = pkg.resolve(s["ref"]) if s["ref"] else None
+        mm = re.match(r"MI_([A-Za-z]+\d+)[A-Za-z]*_", (res or {}).get("name") or "")
+        if mm:
+            for suffix in ("Bag_Inst", "Bag_Parent"):
+                nm = "MI_%s_%s" % (mm.group(1), suffix)
+                f = ctx._find_by_name(nm)
+                if f:
+                    return ("/Game/" + os.path.relpath(f, ctx.roots[0] if ctx.roots else "").replace(os.sep, "/")[:-7]
+                            if ctx.roots and f.startswith(ctx.roots[0]) else "/Game/" + nm), nm
+    return None
+
+
+def materials_for_slots(ctx, pkg, slots, opt=None):
     result = []
+    bag_done = False
     for s in slots:
         res = pkg.resolve(s["ref"]) if s["ref"] else None
         name = res["name"] if res else s["slot"]
+        if (res and name.lower().endswith("void") and not bag_done and getattr(opt, "void_bag", True)):
+            bag = _bag_material_ref(ctx, pkg, slots)
+            if bag:
+                # CH_NPC_Void is a blank-out material the game swaps at runtime; the first void slot is the
+                # bag/strap geometry, which uses the character's bag material
+                bag_done = True
+                res = {"package": bag[0], "name": bag[1]}
+                name = bag[1]
         key = (res["package"] if res else None, name)
         if key not in ctx.mat_cache:
             params = None
@@ -2700,7 +2725,7 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report):
 
     bl_mats = []
     if opt.import_materials and md["slots"]:
-        bl_mats = materials_for_slots(ctx, pkg, md["slots"])
+        bl_mats = materials_for_slots(ctx, pkg, md["slots"], opt)
     elif opt.import_materials:
         report({'INFO'}, "%s: material slots not located" % exp["name"])
 
@@ -2811,6 +2836,11 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         name="Level: Max Instances", default=5000, min=0, max=1000000,
         description="Per instanced/foliage component, create at most this many mesh instances (each is a lightweight "
                     "object sharing the mesh data)")
+    void_bag: BoolProperty(
+        name="Bag On Void Slot", default=True,
+        description="Meshes such as CH_S_MaxDarkRoom01 mark the bag with the blank-out material CH_NPC_Void. "
+                    "Use the character's own bag material (MI_<name>_Bag_Inst) there when it is available; "
+                    "otherwise the slot stays transparent")
     export_textures: BoolProperty(
         name="Export Textures", default=False,
         description="Also write every texture decoded from a .uasset to image files (choose the format below). "
