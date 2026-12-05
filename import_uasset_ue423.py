@@ -1829,7 +1829,10 @@ def build_cloth_material(ctx, mat, params):
     if _sw(params, "Use Base Color Map"):
         base = _nimage(nt, ctx, T("Base Color Texture"), False, uv, (-700, 400))
 
-    mask = _nimage(nt, ctx, T("Mask Texture"), True, uv, (-700, 0))
+    mtex = T("Mask Texture")
+    if mtex and "blank" in mtex[0].lower():
+        mtex = None                                          # TX_Blank_MRO placeholder = no mask
+    mask = _nimage(nt, ctx, mtex, True, uv, (-700, 0))
     if mask is not None:
         r, g, b = _nsep(nt, mask, (-420, 0))                 # ASSUMED packing: R metallic, G roughness, B AO
         if _sw(params, "Use Metallic Map"):
@@ -1873,6 +1876,26 @@ def _img_channel_mean(img, ch=None):
         return 1.0
 
 
+def _skin_fill(img):
+    """Texture atlases (CH_M_Joyce*_Body_D) have black unpainted background, and the finger tips / pads of the
+    skin UVs reach into it. Returns (black fraction, mean skin colour of the painted texels) so those texels can be
+    filled with a plain skin tone."""
+    try:
+        w, h = img.size[0], img.size[1]
+        step = max(1, (w * h) // 262144)
+        a = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(a)
+        a = a[:].reshape(-1, 4)[::step, :3]
+        mx = a.max(axis=1)
+        black = float((mx < 0.01).mean())
+        sk = a[(a[:, 0] > a[:, 1]) & (a[:, 1] > a[:, 2]) & (a[:, 0] > 0.15)]
+        col = sk.mean(axis=0) if len(sk) > 50 else np.array([0.5, 0.3, 0.22], np.float32)
+        lin = np.where(col <= 0.04045, col / 12.92, ((col + 0.055) / 1.055) ** 2.4)   # pixels are sRGB-encoded bytes
+        return black, tuple(float(x) for x in lin)
+    except Exception:
+        return 0.0, (0.21, 0.07, 0.04)
+
+
 def build_skin_material(ctx, mat, params):
     """MM_Skin / MM_SkinWithWrinkles_Hero, MSM_PreintegratedSkin (skin, head, teeth)."""
     nt = mat.node_tree
@@ -1883,6 +1906,14 @@ def build_skin_material(ctx, mat, params):
     uv = tc.outputs["UV"]
 
     base = _nimage(nt, ctx, T("Base Color Map"), False, uv, (-700, 500))
+    if base is not None and hasattr(base, "node") and base.node.image is not None:
+        blk, fill = _skin_fill(base.node.image)
+        if 0.08 < blk < 0.9:                  # an atlas with an unpainted black background: fill those texels
+            r_, g_, b_ = _nsep(nt, base, (-560, 560))
+            mxv = _nmath(nt, 'MAXIMUM', _nmath(nt, 'MAXIMUM', r_, g_, loc=(-420, 560)), b_, loc=(-280, 560))
+            painted = _nmath(nt, 'MULTIPLY', _nmath(nt, 'SUBTRACT', mxv, 0.01, loc=(-140, 560)), 60.0,
+                             clamp=True, loc=(0, 560))
+            base = _nmix(nt, painted, _nrgb(nt, "Skin fill (unpainted texels)", fill, (-300, 700)), base, (150, 560))
     if base is None:
         is_teeth = any("teeth" in (v[0] or "").lower() for v in params["tex"].values() if v)
         base = _nrgb(nt, "Base Color (texture missing)", (0.8, 0.75, 0.66) if is_teeth else (0.55, 0.38, 0.3),
@@ -1928,7 +1959,10 @@ def build_skin_material(ctx, mat, params):
     if sc is not None:
         nt.links.new(base, sc)
 
-    mask = _nimage(nt, ctx, T("Spec/Rough/SS Mask Map"), True, uv, (-700, -100))
+    mask_tex = T("Spec/Rough/SS Mask Map")
+    if mask_tex and "blank" in mask_tex[0].lower():
+        mask_tex = None                    # TX_Blank_MRO: the "no mask" placeholder; as a map it gives zero roughness/specular
+    mask = _nimage(nt, ctx, mask_tex, True, uv, (-700, -100))
     if mask is not None and sel is not None:
         alt = _nimage(nt, ctx, T("SRSMap_Alternate"), True, uv, (-700, -250))
         if alt is not None:
