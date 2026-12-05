@@ -1860,6 +1860,19 @@ def build_cloth_material(ctx, mat, params):
     return mat
 
 
+def _img_channel_mean(img, ch=None):
+    """Mean of an image's colour (ch=None) or one channel (0-2), used to reject all-black placeholder-like maps."""
+    try:
+        w, h = img.size[0], img.size[1]
+        step = max(1, (w * h) // 65536)
+        a = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(a)
+        a = a.reshape(-1, 4)[::step]
+        return float(a[:, :3].mean() if ch is None else a[:, ch].mean())
+    except Exception:
+        return 1.0
+
+
 def build_skin_material(ctx, mat, params):
     """MM_Skin / MM_SkinWithWrinkles_Hero, MSM_PreintegratedSkin (skin, head, teeth)."""
     nt = mat.node_tree
@@ -1871,7 +1884,9 @@ def build_skin_material(ctx, mat, params):
 
     base = _nimage(nt, ctx, T("Base Color Map"), False, uv, (-700, 500))
     if base is None:
-        base = _nrgb(nt, "Base Color (texture missing)", (0.55, 0.38, 0.3), (-700, 500))
+        is_teeth = any("teeth" in (v[0] or "").lower() for v in params["tex"].values() if v)
+        base = _nrgb(nt, "Base Color (texture missing)", (0.8, 0.75, 0.66) if is_teeth else (0.55, 0.38, 0.3),
+                     (-700, 500))
     # MM_SkinWithWrinkles_Hero_AltDiffuse: DiffuseMap_Selector blends in alternate base / SRS / normal maps
     sel_v = S("DiffuseMap_Selector", 0.0)
     sel = _nvalue(nt, "DiffuseMap_Selector", sel_v, (-950, 600)) if sel_v > 0.0 else None
@@ -1898,6 +1913,8 @@ def build_skin_material(ctx, mat, params):
             base = hs.outputs["Color"]
     if _sw(params, "Use AO Map", False):
         ao = _nimage(nt, ctx, T("AO Map"), True, uv, (-700, 150))
+        if ao is not None and _img_channel_mean(ao.node.image if hasattr(ao, "node") else None) < 0.05:
+            ao = None                                  # an all-black AO map would blacken the whole material
         if ao is not None:
             base = _nvec(nt, 'MULTIPLY', base, ao, (200, 450))      # baked AO into the colour
     fw = S("Flush Weight", 0.0)                                      # head blush; 0 in this character
@@ -1918,10 +1935,12 @@ def build_skin_material(ctx, mat, params):
             mask = _nmix(nt, sel, mask, alt, (-560, -100))
     if mask is not None:
         r, g, b = _nsep(nt, mask, (-420, -100))             # ASSUMED packing: R specular, G roughness, B SS
+        mimg = mask.node.image if hasattr(mask, "node") else None
         spec = _bsdf_in(bsdf, "Specular", "Specular IOR Level")
         if _sw(params, "Use Specular Map") and spec is not None:
             nt.links.new(r, spec)
-        if _sw(params, "Use Roughness Map"):
+        # a black roughness channel means a mirror finish (black teeth/skin); keep the default instead
+        if _sw(params, "Use Roughness Map") and (mimg is None or _img_channel_mean(mimg, 1) >= 0.05):
             nt.links.new(g, bsdf.inputs["Roughness"])
         sss = _bsdf_in(bsdf, "Subsurface", "Subsurface Weight")
         if _sw(params, "Use SSValue Map") and sss is not None:
