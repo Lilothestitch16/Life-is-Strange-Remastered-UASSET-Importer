@@ -973,6 +973,79 @@ def decode_pixels(fmt, w, h, data):
     return None
 
 
+def decode_cube_package(pkg, path):
+    """TextureCube (e.g. TX_FX_EyeHighlights_SixPoint_ENV) -> float32 array (6, h, w, 4), face order +X -X +Y -Y +Z -Z
+    (D3D), largest mip, or None. Supports PF_FloatRGBA (half) and PF_B8G8R8A8."""
+    exp = next((e for e in pkg.exports if pkg.class_name(e) == "TextureCube"), None)
+    if exp is None:
+        return None
+    blob = pkg.export_blob(exp)
+    r = Reader(blob)
+    read_tagged(pkg, r, len(blob))
+    p = r.p
+    if struct.unpack_from('<i', blob, p)[0]:
+        p += 16
+    p += 8
+    if struct.unpack_from('<i', blob, p)[0] != 1:
+        return None
+    p += 4 + 16
+    sx, sy, nslices = struct.unpack_from('<3i', blob, p)
+    p += 12
+    n = struct.unpack_from('<i', blob, p)[0]
+    p += 4
+    fmt = blob[p:p + n - 1].decode("latin-1")
+    p += n + 8
+    cooked, flags, cnt, sod = struct.unpack_from('<4i', blob, p)
+    p += 24
+    if not (flags & 0x40 or not (flags & 0x501)) or nslices != 6:
+        return None                          # only inline mips are handled
+    data = blob[p:p + sod]
+    if fmt == "PF_FloatRGBA":
+        a = np.frombuffer(data, np.float16, 6 * sx * sy * 4).astype(np.float32)
+    elif fmt == "PF_B8G8R8A8":
+        a = np.frombuffer(data, np.uint8, 6 * sx * sy * 4).reshape(6, sy, sx, 4)[..., [2, 1, 0, 3]].astype(np.float32) / 255.0
+    else:
+        return None
+    return a.reshape(6, sy, sx, 4)
+
+
+def cube_to_equirect(faces, width=512, height=256):
+    """Resample a (6,h,w,4) UE cube (world: X fwd, Y right, Z up) into an equirectangular float image laid out for
+    Blender's Environment Texture node (Blender world = UE with Y mirrored). Returns (height, width, 3), rows bottom-first."""
+    n = faces.shape[1]
+    u = (np.arange(width) + 0.5) / width
+    v = (np.arange(height) + 0.5) / height
+    phi = (0.5 - u) * 2 * np.pi                       # Blender: u = 0.5 - atan2(y, x) / 2pi
+    theta = (v - 0.5) * np.pi                         # v = 0.5 + asin(z) / pi
+    ph, th = np.meshgrid(phi, theta)
+    bx, by, bz = np.cos(th) * np.cos(ph), np.cos(th) * np.sin(ph), np.sin(th)
+    x, y, z = bx, -by, bz                             # UE direction
+    ax, ay, az = np.abs(x), np.abs(y), np.abs(z)
+    face = np.empty(x.shape, np.int32)
+    U = np.empty_like(x)
+    V = np.empty_like(x)
+    mx = (ax >= ay) & (ax >= az)
+    my = ~mx & (ay >= az)
+    mz = ~mx & ~my
+    for m_, f_p, f_n, up, un, vp, vn in (
+            (mx, 0, 1, lambda: -z / ax, lambda: z / ax, lambda: -y / ax, lambda: -y / ax),
+            (my, 2, 3, lambda: x / ay, lambda: x / ay, lambda: z / ay, lambda: -z / ay),
+            (mz, 4, 5, lambda: x / az, lambda: -x / az, lambda: -y / az, lambda: -y / az)):
+        pos = {0: x, 2: y, 4: z}[f_p] > 0
+        face[m_] = np.where(pos, f_p, f_n)[m_]
+        U[m_] = np.where(pos, up(), un())[m_]
+        V[m_] = np.where(pos, vp(), vn())[m_]
+    fx = np.clip((U + 1) * 0.5 * n - 0.5, 0, n - 1)
+    fy = np.clip((V + 1) * 0.5 * n - 0.5, 0, n - 1)
+    x0, y0 = np.floor(fx).astype(int), np.floor(fy).astype(int)
+    x1, y1 = np.minimum(x0 + 1, n - 1), np.minimum(y0 + 1, n - 1)
+    tx, ty = (fx - x0)[..., None], (fy - y0)[..., None]
+    rgb = faces[..., :3]
+    out = (rgb[face, y0, x0] * (1 - tx) * (1 - ty) + rgb[face, y0, x1] * tx * (1 - ty) +
+           rgb[face, y1, x0] * (1 - tx) * ty + rgb[face, y1, x1] * tx * ty)
+    return out.astype(np.float32)
+
+
 def decode_texture_package(pkg, path, with_raw=False):
     """Decode the largest available mip of the Texture2D in `pkg` -> (w, h, rgba uint8) or None.
     Mip payloads can be inline, in a sibling .ubulk, or (merged single-file packages) appended
@@ -1447,6 +1520,36 @@ class Ctx:
                 pass
         return img
 
+    def get_env_equirect(self, tname, tpkg):
+        """Equirectangular float image (Blender world orientation) from a TextureCube .uasset, or None."""
+        name = tname + " (equirect)"
+        img = bpy.data.images.get(name)
+        if img is not None:
+            return img
+        f = self.find_package_file(tpkg) if tpkg else None
+        pk = self.load_package(f) if f else None
+        if not pk:
+            return None
+        try:
+            faces = decode_cube_package(pk, f)
+            if faces is None:
+                return None
+            eq = cube_to_equirect(faces)
+        except Exception as e:
+            print("[uasset] cube texture %s: %s" % (tname, e))
+            return None
+        h, w = eq.shape[:2]
+        img = bpy.data.images.new(name, w, h, alpha=False, float_buffer=True)
+        px = np.ones((h, w, 4), np.float32)
+        px[..., :3] = eq
+        img.pixels.foreach_set(px.ravel())
+        try:
+            img.pack()                      # pack first: packing after the colour-space change fails for float buffers
+            img.colorspace_settings.name = 'Non-Color'
+        except Exception:
+            pass
+        return img
+
     def load_image(self, tname, tpkg, noncolor):
         """Like get_image, but returns a named 4x4 placeholder when the texture is missing."""
         return self.get_image(tname, tpkg, noncolor) or bpy.data.images.new(tname, 4, 4)
@@ -1707,6 +1810,12 @@ def build_eye_material(ctx, mat, params):
     # --- env highlights (TX_FX_EyeHighlights_SixPoint_ENV): the game reflects a six-point softbox on the cornea,
     # giving the bright catchlights (Iris/Sclera Env. Weight: Courtney 1.0, Kate 0.1). The ENV map is a cube map that
     # is not importable, so two of its spots are reproduced as camera-space mirror reflections, drawn as emission.
+    # Decompiled MM_Eye shader (see FORMAT_NOTES.md): R = 2(N.V)N - V (world space) is bent by the eye normal map, but the
+    # map is flattened to (0,0,1) by lerp(Flatten Normal, 1, iris mask) (at most 5 % bump), so R is the plain mirror vector;
+    # the cube is sampled at R rotated about 'Env. Rotation Axis' by 'Env. Rotation' (0 for every instance seen), weighted
+    # lerp(Sclera Env., Iris Env., iris mask) and faded with distance (1 - min(d / 256 cm, 1)). When the cube file is in the
+    # Content folder it is decoded (six soft spots in world space, see below); otherwise two camera-space spots fitted to
+    # screenshots stand in for it (the screenshot fit already contains the distance fade of the game camera).
     iris_env = S("Iris Env. Weight", 0.5)
     env_w = _nvalue(nt, "Iris Env. Weight", iris_env, (-1500, 1000))
     _expose(mat, env_w)
@@ -1733,10 +1842,70 @@ def build_eye_material(ctx, mat, params):
         sp = _nmath(nt, 'MULTIPLY', _nrange(nt, dot, k - 0.0012, k + 0.0006, 0.0, 1.0, smooth=True,
                                             loc=(500, -1250 - 200 * w_)), w_, loc=(700, -1250 - 200 * w_))
         spots = sp if spots is None else _nmath(nt, 'ADD', spots, sp, clamp=True, loc=(900, -1300))
+    # Real cube map (when TX_FX_EyeHighlights_SixPoint_ENV is in the Content folder): four soft spots in UE WORLD space
+    # (+X, -X, -Y, +Z faces). Sampled in world space like the game, so the catchlights depend on which way the character
+    # faces; 'Env. Rotation (deg)' turns the cube about Z (the game's own Env. Rotation parameter) and
+    # 'Env: Real Cube (0/1)' blends between the screenshot-fitted camera spots (0, default) and the cube (1).
+    env_tex = tex("Env. Map")
+    env_mode = None
+    env_img = ctx.get_env_equirect(env_tex[0], env_tex[1]) if env_tex else None
+    if env_img is not None:
+        # Geometry Normal / Incoming are already world space
+        nwv = _nvec(nt, 'NORMALIZE', geo.outputs["Normal"], None, (-900, -1700))
+        vw = _nvec(nt, 'SCALE', _nvec(nt, 'NORMALIZE', geo.outputs["Incoming"], None, (-1000, -1850)), -1.0, (-900, -1850))
+        ndv_w = _nvec(nt, 'DOT_PRODUCT', nwv, vw, (-700, -1750))
+        refl_w = _nvec(nt, 'SUBTRACT', _nvec(nt, 'SCALE', nwv, _nmath(nt, 'MULTIPLY', ndv_w, 2.0, loc=(-500, -1800)),
+                                             (-300, -1750)), vw, (-100, -1750))
+        # Orientation of the cube relative to the character. The cube is fixed in the game's world, so catchlights
+        # depend on which way the eye faces. These Euler angles (XYZ, degrees) are solved so that a character facing the
+        # camera (Blender front view) shows the two bright spots of the cube (peaks 1.21 / 0.53) where the game close-ups
+        # of Kate and Courtney show their two catchlights; change them to turn the lighting around the character.
+        ori = []
+        for i, (ax_, dv) in enumerate((("X", -58.3), ("Y", -14.67), ("Z", 30.26))):
+            nv = _nvalue(nt, "Env. Orientation %s (deg)" % ax_, dv, (-300, -2000 - 90 * i))
+            _expose(mat, nv)
+            ori.append(_nmath(nt, 'RADIANS', nv, loc=(-100, -2000 - 90 * i)))
+        comb = nt.nodes.new("ShaderNodeCombineXYZ")
+        comb.location = (100, -2000)
+        for i_, o_ in enumerate(ori):
+            nt.links.new(o_, comb.inputs[i_])
+        rot0 = nt.nodes.new("ShaderNodeVectorRotate")
+        rot0.rotation_type = 'EULER_XYZ'
+        rot0.location = (300, -1800)
+        nt.links.new(refl_w, rot0.inputs["Vector"])
+        nt.links.new(comb.outputs["Vector"], rot0.inputs["Rotation"])
+        yaw = _nvalue(nt, "Env. Rotation (deg)", 0.0, (-300, -1900))     # the game's own Env. Rotation (about Z)
+        _expose(mat, yaw)
+        rot = nt.nodes.new("ShaderNodeVectorRotate")
+        rot.rotation_type = 'Z_AXIS'
+        rot.location = (500, -1800)
+        nt.links.new(rot0.outputs["Vector"], rot.inputs["Vector"])
+        _feed(nt, rot.inputs["Angle"], _nmath(nt, 'RADIANS', yaw, loc=(-100, -1900)))
+        envn = nt.nodes.new("ShaderNodeTexEnvironment")
+        envn.image, envn.label, envn.location = env_img, "Env. Map (TextureCube)", (700, -1800)
+        envn.interpolation = 'Linear'
+        nt.links.new(rot.outputs["Vector"], envn.inputs["Vector"])
+        bw = nt.nodes.new("ShaderNodeRGBToBW")
+        bw.location = (500, -1800)
+        nt.links.new(envn.outputs["Color"], bw.inputs["Color"])
+        mode = _nvalue(nt, "Env: Real Cube (0/1)", 1.0, (900, -1950))
+        env_mode = mode
+        _expose(mat, mode)
+        # cube peaks are ~1.2 where the fitted spots peaked at 1.0
+        spots = _nmix(nt, mode, spots, _nmath(nt, 'DIVIDE', bw.outputs["Val"], 1.2, loc=(900, -1800)), (1100, -1850))
     # Kate's 0.1 still shows a small catchlight in game, so keep a floor under the weight
     catch = _nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', spots, iris_mask, loc=(1100, -1300)),
                    _nmath(nt, 'MULTIPLY', _nmath(nt, 'ADD', env_w, 0.35, loc=(900, -1450)), 6.0, loc=(1100, -1450)),
                    loc=(1300, -1350))
+    if env_mode is not None:
+        # game: weight = lerp(Sclera Env. Weight, Iris Env. Weight, iris mask); the sclera reflects the same cube
+        scl_w = _nvalue(nt, "Sclera Env. Weight", S("Sclera Env. Weight", 0.3), (-1500, 1100))
+        _expose(mat, scl_w)
+        scl_catch = _nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', spots, _nmath(nt, 'SUBTRACT', 1.0, iris_mask, clamp=True,
+                                                                                loc=(1100, -1700)), loc=(1300, -1700)),
+                           _nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', scl_w, env_mode, loc=(1100, -1800)), 6.0,
+                                  loc=(1300, -1800)), loc=(1500, -1750))
+        catch = _nmath(nt, 'ADD', catch, scl_catch, loc=(1500, -1350))
     ecol = _bsdf_in(bsdf, "Emission Color", "Emission")
     estr = _bsdf_in(bsdf, "Emission Strength")
     if ecol is not None and estr is not None:
@@ -2668,7 +2837,8 @@ def build_hair_material(ctx, mat, params):
     strand_cache = {}
 
     def strand(kind, tile_name, power_name, enable_name, loc):
-        """Normalised strand factor (1.0 = average) as a value socket, or None when disabled."""
+        """Strand factor s = 1 - (1 - tex)^Power (decompiled MM_Hair pixel shader), as a value socket, or None when
+        disabled. Mean about 0.43 for power 1."""
         if not _sw(params, enable_name, True):
             return None
         tile, power = S(tile_name, 1.0), S(power_name, 1.0)
@@ -2687,32 +2857,33 @@ def build_hair_material(ctx, mat, params):
         sep.location = (loc[0] + 200, loc[1])
         nt.links.new(im.outputs["Color"], sep.inputs[0])
         r = sep.outputs[0]
-        norm = _nmath(nt, 'DIVIDE', r, 0.43, loc=(loc[0] + 380, loc[1]))
         if abs(power - 1.0) > 1e-3:
-            norm = _nmath(nt, 'POWER', norm, power, loc=(loc[0] + 560, loc[1]))
+            inv = _nmath(nt, 'SUBTRACT', 1.0, r, clamp=True, loc=(loc[0] + 380, loc[1]))
+            inv = _nmath(nt, 'POWER', inv, power, loc=(loc[0] + 560, loc[1]))
+            norm = _nmath(nt, 'SUBTRACT', 1.0, inv, clamp=True, loc=(loc[0] + 740, loc[1]))
+        else:
+            norm = r
         strand_cache[key] = norm
         return norm
 
     rmin, rmax = S("Roughness (Min)", 0.38), S("Roughness (Max)", 1.0)
-    # Roughness = lerp(Min, Max, strand): bright streaks rough, dark ones glossy; centred on the mean value
+    # Roughness = lerp(Min, Max, s) (shader: fma(s, Max - Min, Min)); s is the strand factor above
     st_r = strand("r", "Tile Strand UVs (Roughness)", "Strand Power (Roughness)", "Enable Strand Map for Roughness",
                   (-1400, -700))
     mid = 0.5 * (rmin + rmax)
     if st_r is not None:
-        # factor 0.43 average -> lerp(min, max, 0.43*norm)
-        fac = _nmath(nt, 'MULTIPLY', st_r, 0.43, clamp=True, loc=(-250, -700))
-        nt.links.new(_nmix(nt, fac, rmin, rmax, (-60, -700)), bsdf.inputs["Roughness"])
+        nt.links.new(_nmix(nt, st_r, rmin, rmax, (-60, -700)), bsdf.inputs["Roughness"])
     else:
         bsdf.inputs["Roughness"].default_value = rmin + 0.43 * (rmax - rmin)
     spec = _bsdf_in(bsdf, "Specular", "Specular IOR Level")
-    sw = min(max(S("Specular Weight", 0.5), 0.0), 1.0)
+    sw = max(S("Specular Weight", 0.5), 0.0)       # shader: Specular = clamp(s * Specular Weight, 0, 1)
     if spec is not None:                         # parameter default 0.5 == Blender default 0.5
         st_s = strand("s", "Tile Strand UVs (Specular)", "Strand Power (Specular)", "Enable Strand Map for Specular",
                       (-1400, -1100))
         if st_s is not None:
             nt.links.new(_nmath(nt, 'MULTIPLY', st_s, sw, clamp=True, loc=(-60, -1100)), spec)
         else:
-            spec.default_value = sw
+            spec.default_value = min(sw, 1.0)
     w2 = S("Second Specular Weight", 0.0)        # second lobe -> clearcoat (0.25 scale is my choice)
     cw, cr = _bsdf_in(bsdf, "Clearcoat", "Coat Weight"), _bsdf_in(bsdf, "Clearcoat Roughness", "Coat Roughness")
     if cw is not None and w2 > 0:
@@ -2745,7 +2916,8 @@ def build_hair_material(ctx, mat, params):
         st_c = strand("c", "Tile Strand UVs (Scatter)", "Strand Power (Scatter)", "Enable Strand Map for Scatter",
                       (-1400, -1500))
         if st_c is not None:
-            nt.links.new(_nmath(nt, 'MULTIPLY', st_c, min(sc * 0.08, 0.5), clamp=True, loc=(-60, -1500)), shw)
+            # strand factor averages 0.43, so /0.43 keeps the previously calibrated mean sheen
+            nt.links.new(_nmath(nt, 'MULTIPLY', st_c, min(sc * 0.08, 0.5) / 0.43, clamp=True, loc=(-60, -1500)), shw)
         else:
             shw.default_value = min(sc * 0.08, 0.5)
         if sht is not None and getattr(sht, "type", "") == 'RGBA':
@@ -3877,8 +4049,26 @@ class IMPORT_OT_uasset_texture(bpy.types.Operator, ImportHelper):
         try:
             pkg = Package(filepath)
             exp = next((e for e in pkg.exports if pkg.class_name(e) == "Texture2D"), None)
+            if exp is None and any(pkg.class_name(e) == "TextureCube" for e in pkg.exports):
+                faces = decode_cube_package(pkg, filepath)
+                if faces is None:
+                    raise ValueError("unsupported TextureCube format")
+                eq = cube_to_equirect(faces, 1024, 512)
+                h_, w_ = eq.shape[:2]
+                img = bpy.data.images.new(name + " (equirect)", w_, h_, alpha=False, float_buffer=True)
+                px = np.ones((h_, w_, 4), np.float32)
+                px[..., :3] = eq
+                img.pixels.foreach_set(px.ravel())
+                if self.pack:
+                    try:
+                        img.pack()
+                    except Exception:
+                        pass
+                self.report({'INFO'}, "%s: cube map %dx%d per face -> equirectangular %dx%d (Blender world, Y mirrored)" % (
+                    name, faces.shape[2], faces.shape[1], w_, h_))
+                return img
             if exp is None:
-                self.report({'WARNING'}, "%s: no Texture2D in this package (use the mesh/level importer)" % name)
+                self.report({'WARNING'}, "%s: no Texture2D / TextureCube in this package (use the mesh/level importer)" % name)
                 return None
             props = {}
             try:

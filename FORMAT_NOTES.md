@@ -7,7 +7,8 @@ screenshots rather than decoded from the files are marked as such ("calibration"
 
 **Index of the later material work:** eyes (pupil calibration, catchlights) · hair (`MM_Hair`, engine strand map, colour
 calibration) · EP1 NPC materials (`MT_M_*`) · eye-shadow slots · blank mask placeholder · unpainted atlas texels ·
-colour textures whose alpha is not opacity · `MM_PaintSplat_*` · standalone texture / material import.
+colour textures whose alpha is not opacity · `MM_PaintSplat_*` · standalone texture / material import · **shader maps and decompiled
+shaders (last two sections)**.
 
 ## Package container
 - **Single merged files**: no `.uexp`/`.ubulk`; export `SerialOffset` is an absolute file offset.
@@ -176,8 +177,8 @@ because it equals the default). Hair is therefore imported opaque, with no alpha
 
 What survives cooking in a `Material` export: parameter nodes (Scalar/Vector/Texture/StaticSwitch), texture samples,
 `BlendMode`, `TwoSided`, `OpacityMaskClipValue` and `ShadingModel`. Multiply/Lerp/Reroute/Custom nodes and the
-BaseColor/Roughness/Opacity input connections are stripped, so the real shader graph cannot be recovered; the
-builders approximate it from the parameters. `BlendMode` and `TwoSided` are written only when they differ from
+BaseColor/Roughness/Opacity input connections are stripped, so the *node graph* cannot be recovered; the compiled
+shaders can (see "Shader maps inside Material exports" at the end), and the builders approximate the graph from the parameters. `BlendMode` and `TwoSided` are written only when they differ from
 Opaque/False. The importer reads these from the parent chain, with instance overrides on top, and sets Blender backface
 culling to `not TwoSided`.
 
@@ -225,7 +226,7 @@ width); lower shrinks it, higher dilates it. Tested on a flat plane: pupil radiu
 Calibration note: an earlier build assumed 0.7 was neutral, which left Max's pupil (MI value 0.72) at the texture's
 full size, clearly larger than in the game. Pupil radius now scales with the value (neutral 1.0). Against in-game
 screenshots this gives a pupil/iris ratio of about 0.37 at 0.72 versus roughly 0.3 estimated in game; the exact game
-formula is in the stripped material and is not recoverable, so this is a calibrated approximation.
+formula is not in the node graph, so this is a calibrated approximation (the compiled shader, see the last sections, contains it).
 
 ## Addendum: texture wrapping (streaked sleeves, smeared hair)
 
@@ -397,3 +398,103 @@ bottom-left origin). Colour space comes from the asset's own `SRGB` flag and `Co
 material with `build_material`, i.e. the same family dispatch as for meshes (`material_family`): eye, hair, skin,
 cloth, eyelash, eye shadow, glass, unlit, legacy NPC. Missing parents fall back to switch defaults and are reported;
 missing textures become placeholders and are reported.
+
+## Max01 material instances, second pass (Bag_Parent, Head_NoMakeup, Pants, Skin_Dirty, Teeth ...)
+All eleven `MI_Max01_*` files parse and build without errors (checked headless; textures not supplied, so only the
+parameter wiring was exercised). None of the `MM_*` parents were supplied, so family detection comes from the instance's
+own `ShadingModel` and parameter names.
+
+| Instance | Parent chain | Shading model | Builder | Notes |
+|---|---|---|---|---|
+| `MI_Max01_Bag_Inst` | `MI_Max01_Bag_Parent` -> `MM_CharacterBody` | MSM_Cloth, two-sided | cloth | Bag_Inst only overrides the shading model / two-sided flags; every parameter and texture (`T_Max01_Bag_BC/_M/_N`) comes from Bag_Parent |
+| `MI_Max01_Bag_Parent` | `MM_CharacterBody` | MSM_Cloth, two-sided | cloth | Same values as Bag_Inst |
+| `MI_Max01_Body`, `_Pants` | `MM_CharacterBody` | MSM_Cloth, two-sided | cloth | Packed mask `T_Max01_*_M` (metal/rough/AO), normal `_N`; Pants has no `Roughness Power` override (default 1) |
+| `MI_Max01_Hair` | `MM_Hair` | MSM_Hair | hair | Roughness strand tile 4 / power 4, specular tile 2 / power 1.5, scatter 1.26, second specular weight 2.0, shift 2.5; `Use Root to Tip Mask` absent (off) |
+| `MI_Max01_Head` | `MM_SkinWithWrinkles_Hero` | MSM_PreintegratedSkin | skin | Tint (0.90, 0.81, 0.77), flush/tear parameters (Flush Weight 0, Tear Weight 0 = off), wrinkle maps WM1/WM2 |
+| `MI_Max01_Head_NoMakeup` | same | same | skin | Same shader; uses the **`T_MaxBra01_Head_*`** maps (BC/N/AO/F/M), tint neutral white, no tear/flush overrides |
+| `MI_Max01_Skin` | `MM_Skin` | MSM_PreintegratedSkin | skin | `T_Max01_Body_BC/_N/_M`, tint (1.0, 0.998, 0.883), Fresnel falloff power 2, `Enable Texture Adj. on BC` on |
+| `MI_Max01_Skin_Dirty` | `MM_Skin` | same | skin | Same as Skin with **`T_Max01d_Dirty_Body_BC`** and `T_Max01d_Dirty_Skin_M` (body normal shared) |
+| `MI_Max01_Teeth` | `MM_Skin` | same | skin | `T_Max_Teeth_BC`, default teeth AO/mask textures, normal map off, Fresnel falloff 1 |
+| `MI_Max01_Eye` | `MM_Eye` | MSM_Eye | eye | Pupil Scale 0.72, Iris Radius 0.16, Env weights 0.3 / 0.12 (see the eye sections above) |
+
+What "decompiling" gives here: the cooked `MM_*` materials lose their expression graph (Multiply / Lerp / Reroute / Custom
+nodes are stripped), **but each Material export still contains the serialized shader map: zlib-compressed SM5 (DXBC)
+bytecode for every permutation.** (An earlier version of this note said the compiled shaders were not in the files; that
+was wrong.) They were extracted, disassembled and converted to readable GLSL: see `decompiled_shaders/README.md`. The
+importer's materials are still parameter-driven reconstructions; the shaders are the reference to check them against.
+
+## Hair formulas taken from the decompiled MM_Hair shader (applied)
+Per channel the shader computes the strand factor `s = 1 - (1 - tex(uv * Tile))^Power` (not `tex / 0.43` raised to the power,
+which the importer used before). Outputs: Roughness = `lerp(Roughness Min, Roughness Max, s)`; Specular = `clamp(s * Specular Weight, 0, 1)`
+(unnormalised, so about 0.43x the previous value); the Metallic pin carries `clamp(s * Scatter Weight, 0, 1)` (mapped to sheen, mean
+level unchanged); second specular weight is also multiplied by the specular strand. The tangent is `lerp(Tangent B, Tangent A, s_tangent)`
+with `s_tangent` from `Strand Contrast (Tangents)`; MI values have A = B = (0,1,0) for Max and Victoria, so the fixed anisotropic direction is
+kept. Not applied: pixel depth offset, the gradient-texture colour path (only used when `Use Base Color Map` is off), eye reflection terms.
+
+## Shader maps inside Material exports (how the shaders were recovered)
+Applies to the cooked `MM_*` parent materials (checked on MM_Hair, MM_Eye, MM_EyeShadow, MM_Eyelash, MM_Skin,
+MM_SkinWithWrinkles_Hero (+ _AltDiffuse), MM_CharacterBody, MM_PaintSplat_Body/Hair/Head, MI_Generic_Eyeglass).
+
+- The `Material` export is large (130-600 KB) because, after the tagged properties and expression list, it holds the serialized
+  **FMaterialShaderMap**. It is a UE 4.23 *frozen memory image*: pointer-heavy, 8-byte aligned structures, not a plain property list.
+- A string table lists the shader types, vertex factories and uniform-expression types present, each as `int32 length, ASCII
+  (NUL-terminated), 4-byte hash` (`TBasePassPSFNoLightMapPolicy...`, `TGPUSkinVertexFactory`, `FMaterialUniformExpressionScalarParameter`,
+  then the parameter names such as `Iris Radius`). Parameter names appear in **first-use order** per expression type, which is the
+  order of the Material's parameters (vector, scalar, texture).
+- Shader code is stored **zlib-compressed** (`78 9C`). Decompressing every stream and scanning for `DXBC` (container header; total size is the
+  `uint32` at +24) yields **Shader Model 5 bytecode**: vertex, pixel, geometry and compute shaders for every permutation (lighting
+  policy, vertex factory, depth / velocity / shadow passes). The distinct count per material is 34-115. Extracting is 30 lines of Python
+  (`decompiled_shaders/extract.py`).
+- Base-pass pixel shaders write the GBuffer: `SV_Target` (lit colour), `1` (world normal * 0.5 + 0.5, plus a per-object value),
+  `2` (metallic, specular, roughness, shading-model id), `3` (base colour + AO/dither), `4`-`6` (custom data, velocity, static
+  shadowing). MSM_Hair has one more output. Translucent materials (MM_EyeShadow, glass) have a single output.
+- The material parameters live in a constant buffer (`cb2` or `cb3` depending on the permutation); `cb0` is the view, `cb1` the primitive.
+  Scalars are packed four per float4 and **folded sub-expressions get their own slots**, so slot -> parameter-name is not recoverable
+  from the name order alone; the uniform-expression set itself is in the frozen image and was not decoded. Texture `t#` order follows the
+  `TextureParameter` order.
+- Toolchain used: dxbc-spirv (`dxbc_disasm`, `dxbc_compiler`: DXBC -> SPIR-V) and SPIRV-Cross (SPIR-V -> GLSL 460,
+  `--vulkan-semantics`), both built from source. Output names are SSA temporaries.
+- Limits: the file carries all permutations of the *parent's* default static switches only. Static-switch instance overrides
+  (`Use Base Color Map` etc.) select code paths that are not all present; e.g. MM_Hair's compiled default path takes its colour from a
+  gradient lookup, whereas instances with `Use Base Color Map` on use the texture.
+
+## Decompiled shader findings
+**MM_Hair (read and applied).** Strand factor per channel: `s = 1 - (1 - tex(uv * Tile))^Power`. Roughness = `lerp(Min, Max, s)`;
+Specular = `clamp(s * Specular Weight)`; Metallic pin = `clamp(s * Scatter Weight)`; second-specular weight = `s_spec * Second Specular Weight`;
+tangent = `lerp(Tangent B, Tangent A, s_tangent)`; colour (default path) = gradient texture sampled at `(fract(-(1-t)^p), Color Gradient ID)`.
+A pre-integrated LUT is sampled at `dot(N, L) * 0.5 + 0.5` for scatter; pixel depth offset moves depth from a strand map (`PDO Weight`,
+`PDO Mask Strength`). The importer applies the strand, roughness, specular and scatter formulas (see the section above).
+
+**MM_Eye (read, not applied).** Normal map UV = `uv / Normal UV Scale + 0.5 - offset`; the normal is blended toward (0, 0, 1) by `Flatten
+Normal` and a smoothstep of radial distance with two limbus edges (about 0.035 and 0.045 plus the Limbus terms); the reflection vector is
+bent by that normal, rotated about `Env. Rotation Axis` by `Env. Rotation` (sin/cos Rodrigues rotation) and used to sample the `Env. Map`
+cube; the result is distance-faded (`1 - min(dist / 256, 1)`) and weighted by `Iris/Sclera Env. Weight`. Sclera colour is the texture
+blended by `Veins Weight`, times `Sclera Color`. The add-on approximates the cube with two fixed highlight spots.
+
+*Checked against the add-on (eye reflection steps):* the normal map is blended to (0, 0, 1) by `lerp(Flatten Normal, 1, iris mask)`, so it bends the reflection by at most 5 % (negligible); `Env. Rotation` has no value in `MM_Eye` and none of the instances seen (Chloe, Courtney, Joyce, Kate x2, Max, Victoria) overrides it, so the rotation is the identity; the sclera samples the cube along `normalize(R.x, R.y, R.z - 1)`-like direction, the iris along R itself; per-region weight is `lerp(Sclera Env. Weight, Iris Env. Weight, iris mask)`; the distance fade `1 - min(d / 256 cm, 1)` is already contained in the screenshot-fitted spot strengths. The cube was supplied afterwards and is now decoded and used (see the TextureCube section at the end).
+
+
+**Not yet read:** MM_Skin, MM_SkinWithWrinkles_Hero(+AltDiffuse), MM_CharacterBody, MM_Eyelash, MM_EyeShadow, MM_PaintSplat_*,
+MI_Generic_Eyeglass. They are decompiled in `decompiled_shaders/`.
+
+## TX_FX_EyeHighlights_SixPoint_ENV (TextureCube) and the real eye catchlights (applied)
+- Export class `TextureCube`, `PF_FloatRGBA` (half floats), `TC_HDR`, 64x64 per face, 7 mips; `FTexturePlatformData` is laid out as for a
+  Texture2D, with `NumSlices = 6` in the header and the 6 faces stored back to back in each mip (+X, -X, +Y, -Y, +Z, -Z, D3D order). The
+  importer decodes mip 0 (`decode_cube_package`).
+- Face to direction (UE world: X forward, Y right, Z up; u, v in [-1, 1], v down): +X `(1, -v, -u)`, -X `(-1, -v, u)`, +Y `(u, 1, v)`,
+  -Y `(u, -1, -v)`, +Z `(u, -v, 1)`, -Z `(-u, -v, -1)`.
+- The cube is black except for **six soft spots** (about 2.5 degrees rms radius, grey): UE directions / peak values
+  `(-0.256, -0.877, -0.408) 1.29`, `(-0.411, 0.414, 0.812) 1.21`, `(-0.752, 0.504, -0.425) 1.01`, `(0.992, -0.095, 0.080) 0.64`,
+  `(0.434, 0.500, 0.749) 0.53`, `(-0.692, -0.673, 0.262) 0.47`. (Two faces hold two spots each.)
+- It is sampled in **world space**, so the catchlights depend on the character's orientation. The importer resamples the cube to a
+  1024x512 (512x256 inside materials) equirectangular float image laid out for Blender's Environment Texture node (Blender direction = UE
+  with Y mirrored; `u = 0.5 - atan2(y, x) / 2pi`, `v = 0.5 + asin(z) / pi`; verified with a Cycles render of a sphere), samples it with the
+  world-space mirror vector of the eye normal, rotates by `Env. Orientation X/Y/Z (deg)` then by the game's `Env. Rotation (deg)` about Z, and
+  draws the result as emission with the weight `lerp(Sclera Env. Weight, Iris Env. Weight + 0.35 floor, iris mask)` x 6 / 1.2.
+- **Default orientation** (-58.3, -14.67, 30.26 degrees XYZ Euler): solved from the two spot directions fitted to the Kate / Courtney close-ups
+  (camera space (-0.34, 0.36, 0.87) and (0.32, -0.20, 0.92)); the cube's second and fifth spots (peaks 1.21 / 0.53, 50 degrees apart, ratio 0.44 -
+  the same separation and weight ratio as the fit, which is why they were identified). On the Kate mesh the two fitted spots and cube spots 2 and 5 hit the
+  same two cornea vertices, one per eye. The other four spots stay outside the cornea for a front view, but one lands next to the right eye's catchlight
+  (peak 0.64) and could show on the sclera. Turning the head relative to the lighting moves the catchlights, as in the game.
+- The material property `Env: Real Cube (0/1)` blends back to the old camera-space fit (0); without the cube file the old fit is used.
+- The standalone Import Texture entry also converts a TextureCube into an equirectangular image.
