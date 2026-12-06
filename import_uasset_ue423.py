@@ -3,7 +3,7 @@ bl_info = {
     "author": "community",
     "version": (0, 3, 0),
     "blender": (2, 93, 0),
-    "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23)",
+    "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23) and Unreal Texture / Material (.uasset)",
     "description": "Imports StaticMesh / SkeletalMesh and .umap levels from cooked UE4.23 packages "
                    "with armature, skin weights, materials, lights and volumes",
     "category": "Import-Export",
@@ -1512,7 +1512,7 @@ def _nvec(nt, op, a, b=None, loc=(0, 0)):
             _feed(nt, n.inputs["Scale"], b)
         else:
             _feed(nt, n.inputs[1], b)
-    return n.outputs["Value"] if op == 'LENGTH' else n.outputs["Vector"]
+    return n.outputs["Value"] if op in ('LENGTH', 'DOT_PRODUCT', 'DISTANCE') else n.outputs["Vector"]
 
 
 def _nrange(nt, val, fmin, fmax, tmin, tmax, smooth=False, loc=(0, 0)):
@@ -1580,6 +1580,13 @@ def _nimage(nt, ctx, tex, noncolor, vec, loc, alpha=False, extend='REPEAT'):
     img = ctx.get_image(tex[0], tex[1], noncolor) if tex else None
     if img is None:
         return None
+    if not alpha:
+        # The game reads only RGB here; the cooked alpha is often a different mask (Victoria's hair BC is 0 over
+        # most of the map). Blender would multiply colour by alpha and turn those texels black.
+        try:
+            img.alpha_mode = 'CHANNEL_PACKED'
+        except Exception:
+            pass
     n = nt.nodes.new("ShaderNodeTexImage")
     n.image, n.label, n.location = img, tex[0], loc
     n.extension = extend        # UE textures wrap by default; meshes tile UVs far outside 0-1 (hair, knit)
@@ -1620,7 +1627,22 @@ def build_eye_material(ctx, mat, params):
     y = 900
     iris_r = _nvalue(nt, "Iris Radius", S("Iris Radius", 0.15), (-1500, y))
     iris_s = _nvalue(nt, "Iris Scale", S("Iris Scale", 1.0), (-1500, y - 90))
-    pupil = _nvalue(nt, "Pupil Scale", S("Pupil Scale", 1.0), (-1500, y - 180))
+    # In game the pupil follows the instance's Pupil Scale differently from "baked pupil x Pupil Scale".
+    # Fitted to pupil/iris ratios measured on in-game screenshots (the iris textures bake a pupil of ~0.35-0.5):
+    # MI value -> effective multiplier: 0.68-0.72 (Chloe, Max) -> ~0.59, 0.80 (Joyce) -> ~0.95,
+    # 0.90 (Kate, Courtney) -> ~1.2, 1.00 (Victoria) -> ~1.3; linear in between, slope 1 outside.
+    pupil_ue = S("Pupil Scale", 1.0)
+    _pts = ((0.7, 0.59), (0.8, 0.95), (0.9, 1.2), (1.0, 1.3))
+    if pupil_ue <= _pts[0][0]:
+        pupil_eff = _pts[0][1] + (pupil_ue - _pts[0][0])
+    elif pupil_ue >= _pts[-1][0]:
+        pupil_eff = _pts[-1][1] + (pupil_ue - _pts[-1][0])
+    else:
+        pupil_eff = next(y0 + (y1 - y0) * (pupil_ue - x0) / (x1 - x0)
+                         for (x0, y0), (x1, y1) in zip(_pts, _pts[1:]) if x0 <= pupil_ue <= x1)
+    pupil_eff = min(max(pupil_eff, 0.3), 1.8)
+    pupil = _nvalue(nt, "Pupil Scale", pupil_eff, (-1500, y - 180))
+    mat["Pupil Scale (MI value)"] = pupil_ue            # the unmodified parameter, for reference
     iris_b = _nvalue(nt, "Iris Brightness", S("Iris Brightness", 1.0), (-1500, y - 270))
     lim_f = _nvalue(nt, "Limbus Falloff", S("Limbus Falloff", 8.0), (-1500, y - 360))
     lim_s = _nvalue(nt, "Limbus Scale", S("Limbus Scale", 2.0), (-1500, y - 450))
@@ -1681,6 +1703,50 @@ def build_eye_material(ctx, mat, params):
     spec = _bsdf_in(bsdf, "Specular", "Specular IOR Level")
     if spec is not None:
         nt.links.new(_nmix(nt, iris_mask, scl_sp, iris_sp, (1300, -50)), spec)
+
+    # --- env highlights (TX_FX_EyeHighlights_SixPoint_ENV): the game reflects a six-point softbox on the cornea,
+    # giving the bright catchlights (Iris/Sclera Env. Weight: Courtney 1.0, Kate 0.1). The ENV map is a cube map that
+    # is not importable, so two of its spots are reproduced as camera-space mirror reflections, drawn as emission.
+    iris_env = S("Iris Env. Weight", 0.5)
+    env_w = _nvalue(nt, "Iris Env. Weight", iris_env, (-1500, 1000))
+    _expose(mat, env_w)
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    geo.location = (-1300, -1200)
+    n_cam = nt.nodes.new("ShaderNodeVectorTransform")
+    n_cam.vector_type, n_cam.convert_from, n_cam.convert_to = 'NORMAL', 'WORLD', 'CAMERA'
+    n_cam.location = (-1100, -1200)
+    nt.links.new(geo.outputs["Normal"], n_cam.inputs["Vector"])
+    v_cam = nt.nodes.new("ShaderNodeVectorTransform")
+    v_cam.vector_type, v_cam.convert_from, v_cam.convert_to = 'VECTOR', 'WORLD', 'CAMERA'
+    v_cam.location = (-1100, -1350)
+    nt.links.new(geo.outputs["Incoming"], v_cam.inputs["Vector"])
+    nn = _nvec(nt, 'NORMALIZE', n_cam.outputs["Vector"], None, (-900, -1200))
+    vv = _nvec(nt, 'SCALE', _nvec(nt, 'NORMALIZE', v_cam.outputs["Vector"], None, (-1000, -1350)), -1.0,
+               (-900, -1350))                       # Geometry "Incoming" points away from the viewer
+    ndv = _nvec(nt, 'DOT_PRODUCT', nn, vv, (-700, -1250))
+    refl = _nvec(nt, 'SUBTRACT', _nvec(nt, 'SCALE', nn, _nmath(nt, 'MULTIPLY', ndv, 2.0, loc=(-500, -1300)),
+                                       (-300, -1250)), vv, (-100, -1250))
+    spots = None
+    for dx, dy, dz, w_, k in ((-0.34, 0.36, 0.87, 1.0, 0.9987), (0.32, -0.20, 0.92, 0.45, 0.9993)):
+        d = _nvec(nt, 'NORMALIZE', (dx, dy, dz), None, (100, -1250 - 200 * w_))
+        dot = _nvec(nt, 'DOT_PRODUCT', refl, d, (300, -1250 - 200 * w_))
+        sp = _nmath(nt, 'MULTIPLY', _nrange(nt, dot, k - 0.0012, k + 0.0006, 0.0, 1.0, smooth=True,
+                                            loc=(500, -1250 - 200 * w_)), w_, loc=(700, -1250 - 200 * w_))
+        spots = sp if spots is None else _nmath(nt, 'ADD', spots, sp, clamp=True, loc=(900, -1300))
+    # Kate's 0.1 still shows a small catchlight in game, so keep a floor under the weight
+    catch = _nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', spots, iris_mask, loc=(1100, -1300)),
+                   _nmath(nt, 'MULTIPLY', _nmath(nt, 'ADD', env_w, 0.35, loc=(900, -1450)), 6.0, loc=(1100, -1450)),
+                   loc=(1300, -1350))
+    ecol = _bsdf_in(bsdf, "Emission Color", "Emission")
+    estr = _bsdf_in(bsdf, "Emission Strength")
+    if ecol is not None and estr is not None:
+        # iris "caustic" lift: the game brightens the iris (Iris Caustics ~ 22); a little self-illumination of the
+        # iris colour reproduces the lighter, softer look. Catchlights are added on top, in white.
+        lift = _nmath(nt, 'MULTIPLY', iris_mask, min(S("Iris Caustics", 0.0) / 22.0, 1.5) * 0.10, loc=(1300, -1500))
+        ecol_src = _nmix(nt, _nmath(nt, 'MINIMUM', catch, 1.0, loc=(1500, -1400)), iris_col, (1.0, 1.0, 1.0),
+                         (1500, -1500))
+        nt.links.new(ecol_src, ecol)
+        nt.links.new(_nmath(nt, 'ADD', lift, catch, loc=(1500, -1600)), estr)
 
     # --- wet-surface normal map: tiled about the centre, almost flattened by "Flatten Normal" --
     wet = tex("Normal Map", "Wet Normal Map")
@@ -2774,7 +2840,8 @@ def build_glass_material(ctx, mat, params):
 
 _FAMILY_BY_SHADING = {"MSM_Eye": "eye", "MSM_Hair": "hair", "MSM_PreintegratedSkin": "skin", "MSM_Cloth": "cloth"}
 _FAMILY_BY_ROOT = {"mm_eye": "eye", "mm_hair": "hair", "mm_skin": "skin", "mm_skinwithwrinkles_hero": "skin",
-                   "mm_skinwithwrinkles_hero_altdiffuse": "skin", "mm_characterbody": "cloth",
+                   "mm_skinwithwrinkles_hero_altdiffuse": "skin",
+                   "mm_paintsplat_head": "skin",    # Dark Room paint variant: same skin inputs + paint overlay (AnimationProgress) "mm_characterbody": "cloth",
                    "mm_eyelash": "eyelash", "mm_eyeshadow": "eyeshadow", "mm_translucent_eyeglass": "glass"}
 
 
@@ -3751,18 +3818,220 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
                 len(ctx.missing_textures), ", ".join(sorted(ctx.missing_textures)[:6])))
 
 
+class IMPORT_OT_uasset_texture(bpy.types.Operator, ImportHelper):
+    """Import Texture2D .uasset files (UE 4.23) as Blender images"""
+    bl_idname = "import_image.uasset_texture_ue423"
+    bl_label = "Import Unreal Texture (UE 4.23)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filename_ext = ".uasset"
+    filter_glob: StringProperty(default="*.uasset", options={'HIDDEN'})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+
+    pack: BoolProperty(name="Pack Into .blend", default=True,
+                       description="Store the pixels inside the .blend so it needs no image files")
+    save_file: BoolProperty(name="Also Save Image File", default=False,
+                            description="Write each texture to PNG/TGA/DDS as well")
+    texture_format: EnumProperty(name="Format", items=TEXTURE_FORMATS, default="PNG")
+    export_dir: StringProperty(name="Save Folder", default="", subtype='DIR_PATH',
+                               description="Empty = a 'Textures_Exported' folder next to the .uasset")
+    auto_colorspace: BoolProperty(
+        name="Auto Colour Space", default=True,
+        description="Use Non-Color for textures the game marks as linear (sRGB off, normal maps, masks)")
+    use_alpha_channel: BoolProperty(
+        name="Keep Alpha", default=True,
+        description="Off = alpha is ignored (Alpha Mode: Channel Packed), so colour in transparent texels isn't "
+                    "darkened. Many game textures use alpha as a mask, not opacity")
+
+    def draw(self, context):
+        lay = self.layout
+        lay.prop(self, "pack")
+        lay.prop(self, "auto_colorspace")
+        lay.prop(self, "use_alpha_channel")
+        lay.prop(self, "save_file")
+        if self.save_file:
+            lay.prop(self, "texture_format")
+            lay.prop(self, "export_dir")
+
+    def execute(self, context):
+        paths = [os.path.join(self.directory, f.name) for f in self.files] if self.files and self.directory \
+            else [self.filepath]
+        ok, last = 0, None
+        for pth in paths:
+            img = self._one(context, pth)
+            if img is not None:
+                ok += 1
+                last = img
+        if not ok:
+            return {'CANCELLED'}
+        # show the last one in an open Image Editor
+        for area in context.window.screen.areas if context.window else ():
+            if area.type == 'IMAGE_EDITOR':
+                area.spaces.active.image = last
+        self.report({'INFO'}, "Imported %d texture(s)" % ok)
+        return {'FINISHED'}
+
+    def _one(self, context, filepath):
+        name = os.path.splitext(os.path.basename(filepath))[0]
+        try:
+            pkg = Package(filepath)
+            exp = next((e for e in pkg.exports if pkg.class_name(e) == "Texture2D"), None)
+            if exp is None:
+                self.report({'WARNING'}, "%s: no Texture2D in this package (use the mesh/level importer)" % name)
+                return None
+            props = {}
+            try:
+                b = pkg.export_blob(exp)
+                props = read_tagged(pkg, Reader(b), len(b))
+            except Exception:
+                pass
+            res = decode_texture_package(pkg, filepath, with_raw=True)
+            if res is None:
+                raise ValueError("unsupported pixel format or no readable mip")
+        except Exception as e:
+            self.report({'ERROR'}, "%s: %s" % (name, e))
+            return None
+        w, h, rgba = res[:3]
+        old = bpy.data.images.get(name)
+        if old is not None and tuple(old.size) != (w, h):
+            old.name = name + "_old"
+            old = None
+        img = old or bpy.data.images.new(name, w, h, alpha=True)
+        img.pixels.foreach_set((rgba[::-1].astype(np.float32) / 255.0).ravel())
+        img.update()
+        comp = str(props.get("CompressionSettings"))
+        linear = props.get("SRGB", True) is False or comp.endswith(("TC_Normalmap", "TC_Masks"))
+        try:
+            if self.auto_colorspace and linear:
+                img.colorspace_settings.name = 'Non-Color'
+            if not self.use_alpha_channel:
+                img.alpha_mode = 'CHANNEL_PACKED'
+        except Exception:
+            pass
+        if self.save_file:
+            out = bpy.path.abspath(self.export_dir) or os.path.join(os.path.dirname(os.path.abspath(filepath)),
+                                                                    "Textures_Exported")
+            try:
+                path = export_texture_file(out, name, res, self.texture_format)
+                self.report({'INFO'}, "%s -> %s" % (name, path))
+            except Exception as e:
+                self.report({'WARNING'}, "%s: could not save file: %s" % (name, e))
+        if self.pack:
+            try:
+                img.pack()
+            except Exception:
+                pass
+        self.report({'INFO'}, "%s: %dx%d %s%s" % (name, w, h, res[3][3:], " (Non-Color)" if linear else ""))
+        return img
+
+
+class IMPORT_OT_uasset_material(bpy.types.Operator, ImportHelper):
+    """Import Material / MaterialInstance .uasset files (UE 4.23) as Blender materials"""
+    bl_idname = "import_material.uasset_ue423"
+    bl_label = "Import Unreal Material (UE 4.23)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filename_ext = ".uasset"
+    filter_glob: StringProperty(default="*.uasset", options={'HIDDEN'})
+    files: CollectionProperty(type=bpy.types.OperatorFileListElement, options={'HIDDEN', 'SKIP_SAVE'})
+    directory: StringProperty(subtype='DIR_PATH', options={'HIDDEN', 'SKIP_SAVE'})
+
+    content_root: StringProperty(
+        name="Content Folder", default="", subtype='DIR_PATH',
+        description="Folder that /Game/ maps to. Empty = the add-on preference, else auto-detected from the file "
+                    "location. Parent materials and textures are searched here (and by file name)")
+    texture_dir: StringProperty(
+        name="Texture Folder", default="", subtype='DIR_PATH',
+        description="Folder with textures exported to PNG/TGA/DDS. Searched recursively by texture name")
+    flip_normal_green: BoolProperty(name="Flip Normal Green (DirectX)", default=True)
+    assign: EnumProperty(
+        name="Assign To Selected", default='NONE',
+        items=(('NONE', "Don't assign", "Only create the material"),
+               ('ACTIVE', "Active slot", "Replace the active material slot of every selected mesh"),
+               ('APPEND', "New slot", "Add the material as a new slot on every selected mesh")))
+    fake_user: BoolProperty(name="Fake User", default=True,
+                            description="Keep the material in the .blend even if nothing uses it")
+
+    def draw(self, context):
+        lay = self.layout
+        lay.prop(self, "content_root")
+        lay.prop(self, "texture_dir")
+        lay.prop(self, "flip_normal_green")
+        lay.prop(self, "assign")
+        lay.prop(self, "fake_user")
+
+    def execute(self, context):
+        paths = [os.path.join(self.directory, f.name) for f in self.files] if self.files and self.directory \
+            else [self.filepath]
+        made = []
+        for pth in paths:
+            mat = self._one(context, pth)
+            if mat is not None:
+                made.append(mat)
+        if not made:
+            return {'CANCELLED'}
+        if self.assign != 'NONE':
+            for ob in context.selected_objects:
+                if ob.type != 'MESH':
+                    continue
+                for mat in made:
+                    if self.assign == 'APPEND' or not ob.data.materials:
+                        ob.data.materials.append(mat)
+                    else:
+                        ob.data.materials[ob.active_material_index if ob.active_material_index < len(
+                            ob.data.materials) else 0] = mat
+        self.report({'INFO'}, "Imported %d material(s)" % len(made))
+        return {'FINISHED'}
+
+    def _one(self, context, filepath):
+        name = os.path.splitext(os.path.basename(filepath))[0]
+        try:
+            pkg = Package(filepath)
+        except Exception as e:
+            self.report({'ERROR'}, "%s: %s" % (name, e))
+            return None
+        if not any(pkg.class_name(e) in MATERIAL_CLASSES for e in pkg.exports):
+            self.report({'WARNING'}, "%s: no Material / MaterialInstance in this package" % name)
+            return None
+        ctx = Ctx(filepath, bpy.path.abspath(self.content_root or _pref(context, "content_root")),
+                  bpy.path.abspath(self.texture_dir or _pref(context, "texture_dir")))
+        ctx.flip_green = self.flip_normal_green
+        params = ctx.material_params("/Game/" + name)
+        if not params:
+            self.report({'ERROR'}, "%s: could not read material parameters" % name)
+            return None
+        mat = build_material(ctx, name, params)
+        mat.use_fake_user = self.fake_user
+        fam = material_family(params)
+        self.report({'INFO'}, "%s: parent %s -> %s" % (name, params.get("root") or "?", fam or "generic mapping"))
+        if ctx.missing_parents:
+            self.report({'INFO'}, "%s: parent material not found (%s); switch defaults assumed. Put the parent "
+                        ".uasset in the Content folder." % (name, ", ".join(sorted(ctx.missing_parents))))
+        if ctx.missing_textures:
+            self.report({'WARNING'}, "%s: %d texture(s) not found, placeholders used: %s" % (
+                name, len(ctx.missing_textures), ", ".join(sorted(ctx.missing_textures)[:6])))
+        return mat
+
+
 def menu_func(self, context):
     self.layout.operator(IMPORT_OT_uasset.bl_idname, text="Unreal Asset / Map (.uasset, .umap, UE 4.23)")
+    self.layout.operator(IMPORT_OT_uasset_texture.bl_idname, text="Unreal Texture (.uasset, UE 4.23)")
+    self.layout.operator(IMPORT_OT_uasset_material.bl_idname, text="Unreal Material / Instance (.uasset, UE 4.23)")
 
 
 def register():
     bpy.utils.register_class(UASSET_AddonPreferences)
     bpy.utils.register_class(IMPORT_OT_uasset)
+    bpy.utils.register_class(IMPORT_OT_uasset_texture)
+    bpy.utils.register_class(IMPORT_OT_uasset_material)
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
 
 
 def unregister():
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)
+    bpy.utils.unregister_class(IMPORT_OT_uasset_material)
+    bpy.utils.unregister_class(IMPORT_OT_uasset_texture)
     bpy.utils.unregister_class(IMPORT_OT_uasset)
     bpy.utils.unregister_class(UASSET_AddonPreferences)
 
