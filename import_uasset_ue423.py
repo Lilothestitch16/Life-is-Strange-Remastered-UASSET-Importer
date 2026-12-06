@@ -1,7 +1,7 @@
 bl_info = {
     "name": "UE 4.23 .uasset Importer (Life is Strange Remastered)",
     "author": "community",
-    "version": (0, 3, 0),
+    "version": (0, 4, 0),
     "blender": (2, 93, 0),
     "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23) and Unreal Texture / Material (.uasset)",
     "description": "Imports StaticMesh / SkeletalMesh and .umap levels from cooked UE4.23 packages "

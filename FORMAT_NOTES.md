@@ -1,7 +1,13 @@
-# Life is Strange Remastered (UE 4.23) – format notes from the four sample files
+# Life is Strange Remastered (UE 4.23) – format notes
 
-Samples: `CH_S_Max01` (SkeletalMesh), `MI_Max01_Eye` (MaterialInstanceConstant),
-`MM_Eye` (Material), `T_Max01_Eye` (Texture2D, DXT1). Everything below was checked against these files.
+The first sections were written from four sample files: `CH_S_Max01` (SkeletalMesh), `MI_Max01_Eye`
+(MaterialInstanceConstant), `MM_Eye` (Material) and `T_Max01_Eye` (Texture2D, DXT1). Later addenda come from further
+characters, levels and the game's engine textures, and say what they were checked against. Items that are fits to
+screenshots rather than decoded from the files are marked as such ("calibration", "fitted by eye").
+
+**Index of the later material work:** eyes (pupil calibration, catchlights) · hair (`MM_Hair`, engine strand map, colour
+calibration) · EP1 NPC materials (`MT_M_*`) · eye-shadow slots · blank mask placeholder · unpainted atlas texels ·
+colour textures whose alpha is not opacity · `MM_PaintSplat_*` · standalone texture / material import.
 
 ## Package container
 - **Single merged files**: no `.uexp`/`.ubulk`; export `SerialOffset` is an absolute file offset.
@@ -158,7 +164,7 @@ is present, else the importer assumes the map is used.
 1. **Channel packing.** `Mask Texture` = R metallic / G roughness / B occlusion and `Spec/Rough/SS Mask Map` =
    R specular / G roughness / B subsurface, taken from the parameter and switch names. The channels are explicit
    nodes, so they are easy to rewire if a texture turns out to be packed differently.
-2. `Base Color Saturation` is treated as a multiplier (0 = grey); the subsurface strength (0.1) is an arbitrary scale.
+2. `Base Color Saturation` on skin materials is a desaturation amount (0 = colour untouched; MI_MaxBra01_Skin sets 0 and is coloured in game); the subsurface strength (0.1) is an arbitrary scale.
 3. The hair blend mode lives in `MM_Hair`; masked opacity from the base-map alpha is assumed.
 4. Not reproduced: Fresnel "lighter" tint (all its parameters are 1.0 here, i.e. no effect), wrinkle blending,
    tears, the hair strand maps / scatter / second specular, subsurface profiles.
@@ -261,3 +267,133 @@ David, Warren and Frank share one iris texture (not supplied, so its baked pupil
 `T_David01_Eye` (shared by David, Warren and Frank): baked pupil 0.50 of the iris, mean iris colour about (123, 83, 55),
 i.e. brown. Rendered through the add-on, pupil/iris = David 0.38, Warren 0.41, Frank 0.37, Victoria (Kate's texture,
 Pupil Scale 1.0) 0.35. No in-game screenshots of these four were available to compare against.
+
+## Addendum: levels (.umap) and BuiltData
+
+**Layout.** A cooked `.umap` is the same single-file package format (legacy -7, unversioned). Exports: `World`, `Level`
+(PersistentLevel), `WorldSettings`, and for every actor an `<Class>` export plus its components. Tagged properties work
+as in assets. Links are 1-based FPackageIndex values: an actor's `RootComponent` and a component's `AttachParent` point
+at export `index-1`; a component's export `outer` is its actor. Mesh components reference their asset through an import
+(`StaticMesh` / `SkeletalMesh`), resolved to a `/Game/...` package path and loaded from the Content folder.
+
+**Transforms.** `RelativeLocation` (cm), `RelativeRotation` (FRotator: pitch, yaw, roll in degrees) and
+`RelativeScale3D`, all omitted when default. Rotation uses `FRotator::Quaternion`; world = parent x local, with an
+un-parented non-root component hanging off the actor's root. UE to Blender is the same Y mirror as the meshes:
+`M @ T @ M`, translation x 0.01. Verified: a light with pitch -12 / yaw 13.76 points along (0.9501, 0.2327, -0.2079)
+in UE and (0.9501, -0.2327, -0.2079) in Blender. UE lights shine along +X, Blender lights along -Z, so lamps get an extra
+-90 degree Y rotation; scale is dropped for lights.
+
+**What is imported.**
+| UE component | Blender |
+|---|---|
+| StaticMeshComponent / SkeletalMeshComponent | the mesh asset (same importer, shared mesh data for repeats), placed at the component transform; if the asset is not under the Content folder an empty with `missing_mesh` is placed |
+| Directional / Point / Spot / Rect light | Sun / Point / Spot / Area light; `LightColor` (FColor, sRGB) to linear; `CastShadows`, `SourceRadius`, `LightSourceAngle`, cone angles |
+| SkyLightComponent | world background colour (option); empty with the UE values |
+| ExponentialHeightFog / AtmosphericFog | empty with `ue_` custom properties (density, colour, ...) |
+| BrushComponent (volumes) | wire box from the BSP `Model` bounds x component scale, in a hidden "Volumes" collection; PostProcessVolume `Settings` stored as JSON in `ue_Settings` |
+| Decal / Audio / ReflectionCapture | empty |
+
+Cooked BSP `Model` exports have no tagged properties; after the `None` terminator the bounds are an
+`FBoxSphereBounds` (origin, half-extent, radius) found by scanning for a radius equal to the extent length.
+
+**Light units are approximate.** Unreal exposure is automatic, so there is no exact mapping. Sun strength =
+Intensity x 0.3, point/spot watts = Intensity x 0.02 (both times the "Light Strength" option); UE defaults used when
+`Intensity` is not serialized (sun 10, point/spot 5000). `AttenuationRadius` is stored but not applied.
+
+**Not handled.** Instanced / foliage mesh components keep their per-instance transforms in a native array that is not
+read, so only the component origin is placed (with a warning). Level Blueprint logic, sublevel streaming and
+landscape are not imported. Static-mesh placement was verified with a skeletal mesh and with a missing asset; no
+StaticMesh asset was available to test the shared-data path against real data.
+
+**BuiltData.** `<Map>_BuiltData.uasset` holds a single 71 MB `MapBuildDataRegistry` plus a `LightMapTexture2D` and a
+`ShadowMapTexture2D`: baked lighting only (lightmaps, shadow maps, probes). Blender has no equivalent, so the importer
+detects the package and declines with a message pointing to the .umap.
+
+Tested on `WhatIf_Menu_E1_AMB.umap` (an ambience sub-level: 2 directional lights, 1 point light, sky light, 2 fog
+actors, post-process volume, 2 brush volumes, 9 placeable components; no meshes).
+
+## Addendum: instanced / foliage meshes, streaming, reflection captures (E1_1A maps)
+
+- **Instanced components** (`InstancedStaticMeshComponent`, `HierarchicalInstancedStaticMeshComponent`, foliage): the per-instance transforms are *not* tagged properties. After the tagged properties of the component export there is a bulk array: `int32 elementSize` (64, sometimes 80) then `int32 count`, followed by `count` row-major FMatrix (row-vector convention, translation in row 3). Transpose to get a column matrix, then multiply by the component matrix. E1_1A.umap holds 16 such components / 6018 instances.
+- Importer: each instance becomes an object sharing one mesh datablock (collection `Instances`; original hidden). If the mesh asset is missing, a vertex cloud `<name>_instances` (one vertex per instance, custom props `missing_mesh`, `instance_count`) is created. The add-on option **Max instances** (default 5000 per component) caps the count.
+- **Soft references** (`SoftObjectProperty`, e.g. `LevelStreaming.WorldAsset`): FName (asset path) + FString (sub-path). Used to list the streamed sublevels (E1_1A streams E1_1A_AMB, _BWF, _BackgroundC, _CliffFuture_GR2/GRC/LD, _FX, _FXC, _SD); the importer only reports them – import each .umap separately.
+- **Reflection captures**: shown as spheres sized by `InfluenceRadius`.
+- `*_BuiltData.uasset` (MapBuildDataRegistry) is baked lighting only and is declined by the importer.
+
+## Addendum: outfit-variant meshes (CH_S_MaxBra01)
+Variant meshes reference their own material instances (`MI_MaxBra01_Body/Head/Skin`, plus the shared `MI_Max01_Eye/Hair/Teeth`). If the variant MI file isn't in the Content folder, the importer now retries without the outfit token (Bra/Underwear/Towel/Pajamas) – `MI_Max01_Body` etc. – and reports the substitution. The variant's own textures (e.g. a bra-specific body map) can only appear if the real `MI_MaxBra01_*` files and their textures are provided.
+
+Asset lookup fallback: if an asset isn't at its exact game path, the importer matches the file name (case-insensitive) anywhere under the Content folder / the mesh's folder, so misfiled textures (e.g. `T_MaxBra01_*` placed in `Tex/Max01`) are still found.
+
+## Addendum: texture export
+`decode_texture_package(..., with_raw=True)` also returns the pixel-format string and the raw top-mip payload. PNG (zlib + CRC chunks) and TGA (type 2, 32 bpp, top-left) are written in pure Python; DDS uses the legacy header with FourCC `DXT1/DXT3/DXT5/ATI2` (BC5) so the original blocks are copied verbatim, otherwise an A8R8G8B8 bitmask header.
+
+## Addendum: CH_NPC_Void (unlit emissive-only material)
+`/Game/Packages/Characters/EP1/CH_Shaders/Materials/CH_NPC_Void` is a base `Material`: `MSM_Unlit`, `BLEND_Masked`, only `EmissiveColor` connected (to a `Constant3Vector`), no OpacityMask, no textures. The constant is stripped from the cooked file; black unlit looked wrong on the Max DarkRoom bag, so the importer builds it as a fully transparent (void) surface. Used by `CH_S_MaxDarkRoom01` on the bag/strap and a second small slot.
+
+`CH_S_MaxDarkRoom01` slot 1 (`CH_NPC_Void`) is the bag + strap geometry: its UVs (0..1) fit `T_Max01_Bag_BC/M/N` exactly. The game swaps the blank-out material at runtime, so the importer's **Bag On Void Slot** option substitutes `MI_<Char>_Bag_Inst` (found via the sibling `MI_<Char>_*` names) on the first void slot; later void slots stay transparent. `T_Max01_Bag_WetMask` is a rain/wetness parameter texture and isn't used.
+
+## Addendum: hair look (MM_Hair)
+Hair was too glossy/orange next to in-game: second-specular → coat now `Second Specular Weight × 0.08` (was 0.25), anisotropy 0.3 (was 0.6), and the missing `Strand Map` streaks are approximated with a noise texture stretched along V (160×Tile Strand UVs in U, 5 in V), modulating base colour by ±17 %. Colour itself comes from `T_Max01_Hair_BC`; calibration of tint against in-game screenshots still needs the real texture.
+`T_Max01_Hair_BC` is a flat colour (2048², sRGB 84,51,24), so Max's in-game ash-brown (mid-tones ~135,110,80 – 160,130,100 sampled from screenshots) comes from the shader, not the texture. The importer adds a "Hair Scatter" Hue/Saturation node (linear space: saturation 1 − 0.28·ScatterWeight, value 1 + 1.35·ScatterWeight; Max ScatterWeight = 1.26) which probes at ≈(135,106,90) sRGB. Only Max's hair has been calibrated.
+Hair base maps (2048², near-flat colours, sRGB mean): Max01 84,51,24 | Chloe01 10,100,194 | ChloeChild 190,115,57 | ChloeUnderwear01 49,100,142 | ChloeWheelChair 149,98,36 | Kate01 161,105,30. Because Chloe's blue already matches the game, the earlier multiplicative lift was replaced by an additive warm scatter term `0.075·min(ScatterWeight,1.3)²·(1.29,0.93,0.78)` (linear). Resulting base colours: Max (134,105,90), Chloe01 (35,104,194), Chloe02 (124,136,163), ChloeChild (191,117,63), Wheelchair (151,101,44), Kate (162,107,39). Only Max is checked against a screenshot; Chloe02 (weight 3.1) may look too washed.
+Correction: matching lit in-game screenshots as if they were albedo made the hair far too bright in Blender (viewport lighting adds its own). The scatter term is now a small albedo-level desaturation `0.0155·min(weight,1.3)²·(0.75,1.2,1.5)` (linear): Max → (92,70,61), Chloe01 (24,103,194), Chloe02 (67,112,151), ChloeChild (190,115,61), Wheelchair (150,99,41), Kate (161,106,36).
+Hair-card UVs are isotropic (≈0.42 m per UV unit in both U and V; ~47 % of triangles have their long side along U), so a UV-aligned strand pattern runs the wrong way on many cards and, at the old 320 U-scale, was ~1 mm fine. The strand-streak approximation now uses Object-space coordinates (≈5 mm across, ≈10 cm along Z, i.e. 100×Tile Strand UVs per metre across).
+
+## Addendum: hair, final model (MM_Hair)
+Lit in-game Max hair is warm golden-brown with darker roots and lighter tips; the cooked base map is a single flat colour, so the earlier noise streaks and desaturating "scatter" term were removed. The importer now writes a per-vertex float attribute `ue_root_tip` (0 root … 1 tip, estimated from each hair vertex's distance to the middle of the head; correlates 0.81 with height on Max) and the hair material multiplies the base colour by 0.7 + 0.6·tip. Second-specular → coat weight is `weight × 0.04`, anisotropy 0.3, Specular Tint is warm (1, 0.82, 0.6). Material custom property `ue_hair` marks hair materials.
+
+## MM_Hair reverse engineering (final)
+MM_Hair uses MSM_Hair: pins are Metallic = scatter, Specular, Roughness, Normal = strand tangent. Tangent A = (0,1,0) and strands measured along the mesh V direction (96% of hair triangles, UV density ~0.42 m/unit on both axes). The importer therefore: feeds a UV Tangent node into Principled anisotropy (rotation 0.25 so the stretched highlight runs along V), maps Scatter Weight to a warm Sheen, keeps Roughness Min/Max, Specular Weight, Second Specular (as a faint coat) and Desat, and applies the per-vertex `ue_root_tip` root-to-tip ramp. Strand/flow/gradient maps (engine defaults) are not shipped with the game files, so their streak detail is not reproduced.
+
+## MM_Hair, with the engine default textures (supersedes the root-to-tip notes above)
+- `TX_Default_Flow` is a constant (0,1,0) -> flow along V; `Use Flow Map` is off anyway. `TX_ColorGradient_BC` is a 256x64 palette (8 rows of 8 px, x = root->tip) but `Use Root to Tip Mask` is False in every hair MI, so **no root-to-tip gradient exists in the game's shader**; the earlier `ue_root_tip` ramp was removed.
+- `TX_DefaultHair_Strand_M` (512x512 DXT1, mean 0.43, tileable) is fine vertical streaks (variation along U, long along V). MM_Hair samples it separately for Specular, Roughness, Scatter, Second Specular, PDO and Tangents, each with `Tile Strand UVs (X)` and `Strand Power (X)`, gated by `Enable Strand Map for X`. Base colour = `Base Color Map` only.
+- Importer: Roughness = lerp(Min, Max, 0.43*strand^power), Specular = Specular Weight * strand/0.43, Sheen (scatter) modulated the same way; anisotropy along V. A 256x256 copy of the strand map is embedded in the add-on and used when the game texture isn't found.
+
+## Hair colour calibration
+`Desat` is 0.01 on every hair MI, yet the game's hair is clearly less saturated than the Base Color Maps (child Chloe 190,115,57 -> muted brown in game). The importer adds an empirical "Hair Calibration" Hue/Saturation node (saturation x0.92 in Blender's linear HSV, value x0.88; ~x0.8 saturation as seen) and uses neutral specular/sheen tints (the earlier warm tints made light hair too orange). This is a visual fit, not a value read from the file. Edit the node to taste.
+
+## EP1-era NPC materials (MT_M_*)
+`MT_M_ChloeWheelChair01_Body/Head` are MaterialInstanceConstants of `Simple_CH_NPC_Body_Cubemap` / `Simple_CH_NPC_Head_Cubemap` (MSM_Cloth override). Textures: Diffusemap (_D), NormalMap+Roughness (_N), RoughnessMap (_R), SpecularColorMap (_S), `RGB Mask_unused_Emi_Skin` / `RGB Mask_unused_unused_Skin` (_RGB; channel names suggest B = skin, G = emissive on the body); scalar Specular Multiplier; head vector SSS Color. `build_legacy_npc_material` maps them (R of RoughnessMap -> roughness, S red x0.5 x multiplier -> specular, skin mask B -> subsurface weight 0.1 with SSS Color). Channel meanings are inferred from the names; the parent shader graph was not available.
+
+## Eye-shadow slots pointing at the teeth material
+CH_S_KateSuit01 lists the slot `MI_Kate01_EyeShadow` with the import `MI_Kate01_Teeth` (and the gums slot with it too), so the same instance was used twice and the eye-shadow geometry rendered with the teeth texture (black). The importer now treats a slot whose name contains "EyeShadow" as eye shadow: it uses `MI_<slot>` if present, else `/Game/SirenBaseMaterials/Character/MM_EyeShadow`.
+
+## Blank mask placeholder
+`MI_JoyceYounger01_Skin` uses `Spec/Rough/SS Mask Map = TX_Blank_MRO`, the engine's "no mask" texture. Read as a mask it gives zero specular/roughness (black mirror skin), so masks named *blank* are now ignored (defaults used).
+
+## Unpainted atlas texels (Joyce skin)
+`CH_M_JoyceYounger_Body_D` is a body atlas with a black unpainted background; the hand/finger UVs of the skin slot reach into it, giving black fingertips and finger pads. The skin builder now detects atlases with a large black fraction and fills texels with max(RGB) < ~0.01 with the mean painted skin colour ("Skin fill (unpainted texels)" node).
+
+Atlas padding: the unpainted texels are now also dilated from the nearest painted texels (`_dilate_atlas`), because bilinear filtering otherwise drew dark seam lines along island edges (palm creases, wrist).
+
+## Eye catchlights (Kate, Courtney)
+`MI_Kate01_Eye` / `MI_Courtney01_Eye` use MM_Eye with `Env. Map = TX_FX_EyeHighlights_SixPoint_ENV` (a cube map) weighted by `Iris Env. Weight` / `Sclera Env. Weight` (Courtney 1.0, Kate 0.1; in game Courtney's eyes show strong catchlights, Kate's small ones). The cube map is not importable, so the eye shader mirrors two of its six spots in camera space (reflection vector from the mesh normal, thresholded dot products, emission scaled by `(Env Weight + 0.35) * 6`), plus a small iris self-illumination from `Iris Caustics`. The spot directions and sizes were fitted by eye to in-game screenshots, not read from the file. `MI_Kate01_Eye_E2_4C_CampusB_LD2` differs from `MI_Kate01_Eye` only by `Enable Eye Redness = True` / `Eye Redness Weight = 1.0`.
+
+## Pupil Scale calibration (eyes)
+Pupil/iris ratios measured on in-game screenshots versus what "baked pupil x Pupil Scale" gives: the game pupil grows much faster with the instance value than linearly. Fitted lookup (instance value -> effective multiplier on the baked pupil): 0.70 -> 0.59 (Chloe 0.68, Max 0.72), 0.80 -> 0.95 (Joyce), 0.90 -> 1.20 (Kate, Courtney), 1.00 -> 1.30 (Victoria, game ratio ~0.45); linear in between, slope 1 outside. The raw instance value is kept as the material custom property "Pupil Scale (MI value)". This is a fit to six characters, not a decoded formula; Joyce's point rests on one screenshot of a dark iris.
+
+## Colour textures whose alpha is not opacity (Victoria hair)
+`T_Victoria01_Hair_BC` stores real colour in RGB but its alpha is 0 over most of the map; MM_Hair is opaque and
+ignores it. Blender's Image Texture node multiplies colour by alpha for straight-alpha images, so the hair rendered
+black. `_nimage` now sets `alpha_mode = 'CHANNEL_PACKED'` whenever the alpha output is not wired (colour-only use).
+Nodes that do use alpha (eyelash BCA) are unchanged.
+
+## MM_PaintSplat_* (Victoria, Dark Room)
+`MI_Victoria01_Paint_Head` has parent `MM_PaintSplat_Head`, which was not mapped to any builder, so the face fell
+through to a generic mapping and rendered black. It takes the same inputs as `MM_SkinWithWrinkles_Hero`, so it is
+now built with the skin builder. The paint overlay (`AnimationProgress` with `AnimationProgressMap`, `PaintColor`)
+is not reproduced; the instances are at progress 0, i.e. clean skin.
+
+## Standalone texture and material import (operators)
+`import_image.uasset_texture_ue423` decodes the first `Texture2D` export of each selected package with the same
+decoder the materials use (DXT1/3/5, BC5, B8G8R8A8, G8) and creates an RGBA float image (rows flipped to Blender's
+bottom-left origin). Colour space comes from the asset's own `SRGB` flag and `CompressionSettings`
+(`TC_Normalmap`, `TC_Masks` or sRGB off -> Non-Color). *Keep Alpha* off sets `alpha_mode = CHANNEL_PACKED`.
+
+`import_material.uasset_ue423` reads `Material` / `MaterialInstanceConstant` exports through `Ctx.material_params`
+(parent chain resolved by game path, then by file name under the Content folder or the file's folder) and builds the
+material with `build_material`, i.e. the same family dispatch as for meshes (`material_family`): eye, hair, skin,
+cloth, eyelash, eye shadow, glass, unlit, legacy NPC. Missing parents fall back to switch defaults and are reported;
+missing textures become placeholders and are reported.

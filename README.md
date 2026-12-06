@@ -6,6 +6,7 @@ Imports cooked **Unreal Engine 4.23** assets from *Life is Strange: Remastered* 
 - Skeletons, bone hierarchy and skin weights
 - Materials and textures (shader approximations rebuilt from the material-instance parameters)
 - Levels (`.umap`): placed meshes, foliage/instanced meshes, lights, sky, fog, volumes, reflection captures
+- **Standalone textures** (`Texture2D` `.uasset` → Blender images, optional PNG/TGA/DDS) and **standalone materials / material instances**
 
 Single file: `import_uasset_ue423.py` (Blender 2.93+, developed and tested against Blender 5.1).
 
@@ -15,7 +16,10 @@ Single file: `import_uasset_ue423.py` (Blender 2.93+, developed and tested again
 
 1. Blender → **Edit → Preferences → Add-ons → Install…** (in Blender 4.2+: the drop-down arrow → *Install from Disk…*).
 2. Pick `import_uasset_ue423.zip` (or the `.py` itself) and enable **UE 4.23 .uasset Importer (Life is Strange Remastered)**.
-3. The importer appears under **File → Import → Unreal Asset / Map (.uasset, .umap, UE 4.23)**.
+3. Three entries appear under **File → Import**:
+   - **Unreal Asset / Map (.uasset, .umap, UE 4.23)** – meshes, characters, levels
+   - **Unreal Texture (.uasset, UE 4.23)** – textures on their own
+   - **Unreal Material / Instance (.uasset, UE 4.23)** – materials on their own
 
 ## What you need
 
@@ -36,6 +40,28 @@ Assets are looked up by game path first; if not found there, by file name anywhe
 3. Select one or more mesh `.uasset` files (e.g. `CH_S_Max01.uasset`) and import.
 
 You get a mesh, an armature, vertex groups with skin weights, and materials. Characters share a skeleton asset (e.g. `CH_M_Joyce01B_Skeleton`); with **Use Full Skeleton Asset** on, the armature contains every bone of that skeleton, including unused facial bones, so animations/poses line up. Bone matching is case-insensitive (UE names are).
+
+### Textures on their own
+**File → Import → Unreal Texture (.uasset, UE 4.23)** loads one or more `Texture2D` files as Blender images (multi-select works).
+
+| Option | Default | Meaning |
+|---|---|---|
+| Pack Into .blend | on | Store the pixels in the .blend so it needs no image files |
+| Auto Colour Space | on | Non-Color for textures the game marks as linear (sRGB off, normal maps, masks) |
+| Keep Alpha | on | Off = alpha ignored (Alpha Mode *Channel Packed*). Many game textures use alpha as a mask, not opacity, and Blender would otherwise darken the colour where alpha is 0 (e.g. `T_Victoria01_Hair_BC`) |
+| Also Save Image File | off | Also write PNG / TGA / DDS (format + folder below it) |
+
+### Materials on their own
+**File → Import → Unreal Material / Instance (.uasset, UE 4.23)** builds Blender materials from `Material` / `MaterialInstanceConstant` files (multi-select works). Textures and the parent material (`MM_*`) are found under the Content folder or by file name.
+
+| Option | Default | Meaning |
+|---|---|---|
+| Content Folder / Texture Folder | – | As for meshes (empty = add-on preferences, then auto-detect) |
+| Flip Normal Green (DirectX) | on | As above |
+| Assign To Selected | Don't assign | Replace the active slot, or add a new slot, on every selected mesh |
+| Fake User | on | Keep the material even if nothing uses it |
+
+The info line after each import names the parent material and the builder used (e.g. `parent MM_Hair -> hair`), and lists missing parents/textures.
 
 ### Levels
 Select a `.umap`. The importer creates, grouped into collections:
@@ -75,7 +101,7 @@ Blender can't open a folder browser from inside the import dialog (it shows *"Ca
 
 ## Converting textures (PNG / TGA / DDS)
 
-- **Standalone:** select one or more `Texture2D` `.uasset` files (multi-select works), tick **Export Textures**, pick a format and import. Each texture is converted and also loaded into Blender.
+- **Standalone:** use **Import → Unreal Texture** and tick *Also Save Image File*, or select `Texture2D` files in the main importer with **Export Textures** ticked. Either way the texture is also loaded into Blender.
 - **While importing meshes/levels:** with **Export Textures** on, every texture the materials decode from a `.uasset` is also written to the export folder.
 - **PNG** is lossless; **TGA** is uncompressed 32-bit (top-left origin); **DDS** keeps the game's original DXT1/DXT3/DXT5/BC5 blocks (largest mip only, no mip chain) and falls back to uncompressed BGRA for other formats.
 - BC5 normal maps are written with Z reconstructed for PNG/TGA; DDS keeps the raw two-channel data. Supported source formats: DXT1/3/5, BC5, B8G8R8A8, G8 (others are skipped with a console message).
@@ -84,14 +110,19 @@ Blender can't open a folder browser from inside the import dialog (it shows *"Ca
 
 UE's cooked materials have their node graphs stripped; only the instance parameters survive. The add-on therefore rebuilds the known Siren base materials (`MM_CharacterBody`, `MM_Skin`, `MM_SkinWithWrinkles_Hero`, hair, eye, teeth, eyelash, eye shadow…) as Principled-BSDF approximations driven by those parameters.
 
-- **Eyes:** iris radius/scale, pupil, brightness etc. are exposed as custom properties on the material (e.g. **Pupil Scale**, neutral = 1.0) with drivers wired to the shader, so you can tweak them without opening the node tree.
+- **Eyes:** iris radius/scale, pupil, brightness etc. are exposed as custom properties on the material (e.g. **Pupil Scale**) with drivers wired to the shader, so you can tweak them without opening the node tree. The game's Pupil Scale is not a plain multiplier: it is mapped through a curve fitted to in-game shots (the raw instance value is kept as *Pupil Scale (MI value)*). Environment catchlights and the iris caustic lift are approximated.
+- **Hair:** `MM_Hair` is rebuilt from its parameters with the engine's default strand map (embedded, so no extra file is needed): per-channel strand tiling for roughness/specular/sheen, along-strand anisotropy, and an editable *Hair Calibration* node (saturation/value) that matches the game's muted look.
+- **Other families:** EP1-era NPC materials (`MT_M_*`, e.g. the Chloe wheelchair), Dark Room paint variants (`MM_PaintSplat_Head` is built as skin; paint overlay not reproduced), eye shadow slots that the mesh points at the teeth material, unpainted texture atlases (Joyce, filled and padded) and the engine's blank-mask placeholder are handled; see `FORMAT_NOTES.md`.
 - **Skin:** colour tint and texture adjustments are applied; `Base Color Saturation` is treated as a desaturation amount.
 - **Outfit variants** (`MI_MaxBra01_*`): if the variant material file isn't found, the base character's material is used and the report says so. Provide the variant `MI_*` files and their textures for the exact look.
 - Textures tile (UV wrap = Repeat); planar eye maps are clamped.
+- Colour textures whose alpha isn't opacity are read as RGB only.
 
 ## Limitations
 
-- **Approximate shaders** – skin subsurface, hair strand maps (`Tile Strand UVs`), eye caustics/iris depth and some environment weights are not reproduced.
+- **Approximate shaders** – skin subsurface, hair PDO (pixel depth offset), AO map and per-strand tangent perturbation (strand-map streaks in specular/roughness/scatter and the along-strand highlight are reproduced), eye caustics/iris depth (approximated) and some environment weights are not reproduced.
+- **Paint overlays** (`AnimationProgress` on `MM_PaintSplat_*`) are ignored; instances at progress 0 look correct.
+- **Pupil/iris sizes and hair colour are calibrated by eye** against game screenshots for a handful of characters (see `FORMAT_NOTES.md`); other characters follow the same curve and may be slightly off.
 - **Baked lighting is not importable** – `*_BuiltData.uasset` files (lightmaps, shadow maps, probes) are declined with a message.
 - **Light units** are an estimate; adjust *Light Strength*.
 - **Level meshes need their assets** – referenced `ST_*` meshes must exist under the Content folder, otherwise you get empties / vertex clouds at the right positions.
@@ -104,7 +135,9 @@ UE's cooked materials have their node graphs stripped; only the instance paramet
 |---|---|
 | Materials are flat colours | Set **Content Folder** and **Texture Folder**; check textures exist as images/uassets |
 | Normals look inverted / bumpy | Toggle **Flip Normal Green** |
-| Material shows white/grey where it shouldn't | Provide the `MI_*` file and its textures; check the report for substitutions |
+| Material shows white/grey where it shouldn't | Provide the `MI_*` file and its textures; check the report for substitutions and for *material file(s) not found* |
+| Part of a character is pure black | Often a texture whose alpha is 0: use the importer's current version, or *Keep Alpha* off when importing the texture alone; also check for an unmapped parent material (`MM_*`) in the info line |
+| Two slots share a name / teeth black | The mesh points the eye-shadow slot at the teeth material; the importer remaps it to `MM_EyeShadow` automatically |
 | Level shows axes instead of meshes | Mesh assets not under the Content folder (see the report's list) |
 | Import "CANCELLED" on a `_BuiltData` file | Expected – baked lighting only |
 | Too many objects in a level | Lower **Max Instances** |
