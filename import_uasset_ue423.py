@@ -1746,6 +1746,10 @@ def _pick(params, kind, names, default):
     return default
 
 
+# Multiplier applied to the instance's Pupil Scale, keyed by the lower-case iris texture name (see build_eye_material).
+EYE_PUPIL_DILATION = {'t_chloe01_eye': 1.15}
+
+
 def build_eye_material(ctx, mat, params):
     nt = mat.node_tree
     nt.nodes.clear()
@@ -1763,7 +1767,20 @@ def build_eye_material(ctx, mat, params):
     y = 900
     iris_r = _nvalue(nt, "Iris Radius", S("Iris Radius", 0.15), (-1500, y))
     iris_s = _nvalue(nt, "Iris Scale", S("Iris Scale", 1.0), (-1500, y - 90))
-    pupil = _nvalue(nt, "Pupil Scale", S("Pupil Scale", 1.0), (-1500, y - 180))
+    # Game-matching dilation. The shader formula is exact for the raw instance value, but in-game screenshots of Chloe show a
+    # visibly larger pupil than the formula gives with her real iris texture (baked pupil ~0.46 of the iris, smaller than
+    # Max's 0.5), so instances that use T_Chloe01_Eye (Chloe, Joyce, Nathan) get Pupil Scale x EYE_PUPIL_DILATION. It is
+    # a plain multiplier on the exposed "Pupil Scale" value; the raw instance value is kept in "Pupil Scale (MI value)".
+    _iris_tex = tex("Iris Base Color Map")
+    _iris_name = (_iris_tex[0] if isinstance(_iris_tex, (tuple, list)) else str(_iris_tex or "")).lower()
+    _dil = EYE_PUPIL_DILATION.get(_iris_name, 1.0)
+    _ps_raw = S("Pupil Scale", 1.0)
+    pupil = _nvalue(nt, "Pupil Scale", _ps_raw * _dil, (-1500, y - 180))
+    try:
+        mat["Pupil Scale (MI value)"] = float(_ps_raw)
+        mat["Pupil Dilation (applied)"] = float(_dil)
+    except Exception:
+        pass
     iris_b = _nvalue(nt, "Iris Brightness", S("Iris Brightness", 1.0), (-1500, y - 270))
     lim_f = _nvalue(nt, "Limbus Falloff", S("Limbus Falloff", 8.0), (-1500, y - 360))
     lim_s = _nvalue(nt, "Limbus Scale", S("Limbus Scale", 2.15), (-1500, y - 450))
@@ -1950,11 +1967,16 @@ def build_eye_material(ctx, mat, params):
     ecol = _bsdf_in(bsdf, "Emission Color", "Emission")
     estr = _bsdf_in(bsdf, "Emission Strength")
     if ecol is not None and estr is not None:
-        # iris "caustic" lift: the shader writes clamp(Iris Caustics, 0, 1) to the G-buffer Metallic channel, which the Eye
-        # shading model (MSM_Eye) reads as its IrisMask: it lights the iris with the refracted iris normal and adds a caustic
-        # on the side away from the light. Blender has no such model, so a little self-illumination of the iris colour (scaled
-        # by the same clamped value) stands in for it. Catchlights are added on top, in white.
-        lift = _nmath(nt, 'MULTIPLY', iris_mask, max(0.0, min(S("Iris Caustics", 0.0), 1.0)) * 0.10, loc=(1300, -1500))
+        # iris "caustic" lift. The deferred-light shader (GlobalShaderCache, MSM_Eye = case 9) lights the iris with
+        #   diffuse = lerp(N.L, (I.L) * (0.8 + 0.2 (P + 1) (C.L)^P), IrisMask),  P = 12 - 11 (I.L),  C = normalize(lerp(I, -N, k)),
+        # I = the iris-plane normal written to the G-buffer, k = clamp(Iris Caustics) * IrisMask (the clamped value is the
+        # G-buffer Metallic channel, read by the light as the caustic weight). The iris is lit like a flat disc (I.L, no
+        # sphere falloff) with a caustic glow of up to 0.8 + 0.2 (P + 1). Blender has no per-light hook for this, so a little
+        # self-illumination of the iris colour, scaled by the same clamped value and by the light pass's own iris mask
+        # (a wider smoothstep over 0.045 UV than the colour mask's 0.035), stands in for it. Catchlights are added on top.
+        lit_mask = _nrange(nt, dist, iris_r, _nmath(nt, 'SUBTRACT', iris_r, 0.045, loc=(-300, 140)), 0.0, 1.0, smooth=True,
+                           loc=(-100, 140))
+        lift = _nmath(nt, 'MULTIPLY', lit_mask, max(0.0, min(S("Iris Caustics", 0.0), 1.0)) * 0.10, loc=(1300, -1500))
         ecol_src = _nmix(nt, _nmath(nt, 'MINIMUM', catch, 1.0, loc=(1500, -1400)), iris_col, (1.0, 1.0, 1.0),
                          (1500, -1500))
         nt.links.new(ecol_src, ecol)

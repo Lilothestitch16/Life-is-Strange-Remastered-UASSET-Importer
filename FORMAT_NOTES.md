@@ -648,3 +648,25 @@ All nine are `MM_Eye` instances with the same static permutation (`Use Secondary
 | Warren | 0.165 | 0.8 | 0.3 | 0.1 | 0.5 | 0.1 | (0.615,0.531,0.531) | T_David01_Eye |
 
 Both share Joyce's Limbus (2.087 / 3.757), Veins 0.6, Iris Caustics 21.78 (clamped to 1 as the G-buffer metallic), Sclera Shadow Hardness 0.3451 (William) / 0.5 (Warren) and Radius 0.38 / 0.39. Warren's very low Iris Brightness (0.3, like David's) makes his irises dark. Full parameter tables for all nine: `decompiled_shaders/MM_Eye/instances_*.txt`.
+
+
+## GlobalShaderCache-PCD3D_SM5.bin (decompiled; applied to the eye material)
+**Container.** A sequence of zlib streams (2,223 of them), each holding one shader-code block: 24 zero bytes of header, then a `DXBC` container (size field at +24). 1,480 unique shaders: 889 pixel, 497 compute, 85 vertex, 4 geometry, 5 other. Reflection data is stripped, so the shader class names are not stored beside the code; the engine's `F...` type names are in the file's name table but are not linked to the blobs. They are identified by their constant-buffer layout instead: `cb0[183]` is the View uniform buffer, and the deferred-light shaders have `cb1[9|10]` (DeferredLightUniforms) and branch on the G-buffer shading-model id. `decompiled_shaders/GlobalShaderCache/index.csv` lists every shader (stage, instruction count, buffers, textures, compared ids, tag); `extract_global.py` reproduces the dump; `GlobalShaderCache_all_shaders.zip` holds all 1,480 `.dxbc` and their disassembly. Decompiled in full: `DeferredLightPS` (smallest of 36 permutations, 1,481 lines of GLSL) and `ReflectionEnvironmentSkyLightingPS` (46 permutations).
+
+**Deferred light, shading-model switch** (`switch r1.x` = GBuffer B.a & 15): case 1 default lit, 2 subsurface, 3 preintegrated skin, 4 clear coat, 5 SSS profile, 6 two-sided foliage, 7 hair, 8 cloth, 9 **eye**, 14 (engine special). The hair case is the Marschner-style model already used for the hair material (sqrt(base) transmission lobe, `0.8/cos` TRT tint, `0.953479 F + 0.046521`), which confirms the earlier hair derivation.
+
+**Eye (case 9), exact.** G-buffer inputs written by `MM_Eye`'s pixel shader (verified in `MM_Eye_PS.glsl`):
+- B.x ("Metallic") = clamp(Iris Caustics, 0, 1); B.y = Specular; B.z = Roughness (iris/sclera blend).
+- CustomData.yz = octahedral world-space **iris normal** I; CustomData.w = 1 - smoothstep(smoothstep(clamp((IR - d) / 0.045))), i.e. the iris mask is `1 - w`, a wider ramp (0.045 UV) than the colour mask's 0.035. CustomData.x = a constant slot that the light ignores.
+Light evaluation, per light (L toward the light, V to the viewer, N the shading normal, M = IrisMask):
+```
+k  = clampedIrisCaustics * M
+C  = normalize( lerp(I, -N, k) )                       // caustic normal
+iNoL = sat(I.L);  P = 12 - 11*iNoL                     // power 12 (light along the iris axis: 1)
+Caustic = 0.8 + 0.2*(P+1) * pow(sat(C.L), P)
+diffuse = lerp( sat(N.L), iNoL*Caustic, M ) * (1 - F) * DiffuseColor / pi
+specular = GGX (D, Smith-joint Vis) with N, F0 = 0.08 * Specular, roughness as written, * sat(N.L)
+```
+So the iris is lit like a flat disc (I.L has no sphere falloff) with a glow of up to 0.8 + 0.2(P+1) (about 3.4 when the light is nearly sideways and lines up with the caustic normal); the sclera uses plain N.L. This **corrects an earlier note**: the clamped Iris Caustics is the caustic weight (it scales how far the caustic normal swings toward -N), and the *iris mask* is CustomData.w. The reflection pass (`ReflectionEnvironmentSkyLightingPS`) forces Metallic to 0 for eyes (shading ids 9 and 5), so the iris is never metallic for ambient reflections either.
+
+**In the add-on.** Blender has no per-light hook, so the caustic is still a self-illumination stand-in; it now uses the light pass's own iris mask (0.045 ramp) and `clamp(Iris Caustics) * 0.10`. The exact formulas above are what an OSL/custom-light implementation would use.
