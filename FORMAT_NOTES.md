@@ -670,3 +670,31 @@ specular = GGX (D, Smith-joint Vis) with N, F0 = 0.08 * Specular, roughness as w
 So the iris is lit like a flat disc (I.L has no sphere falloff) with a glow of up to 0.8 + 0.2(P+1) (about 3.4 when the light is nearly sideways and lines up with the caustic normal); the sclera uses plain N.L. This **corrects an earlier note**: the clamped Iris Caustics is the caustic weight (it scales how far the caustic normal swings toward -N), and the *iris mask* is CustomData.w. The reflection pass (`ReflectionEnvironmentSkyLightingPS`) forces Metallic to 0 for eyes (shading ids 9 and 5), so the iris is never metallic for ambient reflections either.
 
 **In the add-on.** Blender has no per-light hook, so the caustic is still a self-illumination stand-in; it now uses the light pass's own iris mask (0.045 ramp) and `clamp(Iris Caustics) * 0.10`. The exact formulas above are what an OSL/custom-light implementation would use.
+
+## Pupil Dilation (Chloe, Joyce, Nathan)
+The MM_Eye pupil formula is exact for the raw instance value, but with Chloe's real iris texture (`T_Chloe01_Eye`, baked pupil about 0.46 of the iris;
+the earlier calibration had used Max's texture, 0.5) the result was visibly smaller than in game screenshots. Instances whose iris map is `T_Chloe01_Eye`
+(Chloe 0.68, Joyce 0.80, Nathan 0.80) now get `Pupil Scale x 1.15` (`EYE_PUPIL_DILATION` in the add-on). Chloe: 0.68 -> 0.78. The factor is an empirical
+fit to screenshots, not a decoded value. The raw value is kept in the material property `Pupil Scale (MI value)`, and the multiplier in
+`Pupil Dilation (applied)`; the exposed `Pupil Scale` property drives the node, so it can be changed per material (set it back to the MI value for the raw formula).
+
+## MM_Eye / eye instances from FModel JSON (Dana, Frank, Grant added)
+The JSON exports (MM_Eye plus ten instances) carry parameter names, defaults and overrides but no expression wiring (every `Expression` is null, only
+`ExpressionName` strings), so they confirm the decompiled graph rather than change it.
+- All 25 MM_Eye scalar defaults, 4 vector defaults and the two static switches (`Use Secondary Environment` = true, `Enable Eye Redness` = false) equal
+  the values the add-on already assumed; nothing changed. The seven instances already built in (Max, Chloe, Joyce, David, Kate, Nathan, Victoria) match the JSON value for value.
+- New built-in presets (used when the .uasset instance is not found): `MI_Dana01_Eye` (Iris Scale 0.92, Iris Radius 0.195, Pupil Scale 0.70, Iris Brightness 0.4,
+  own `T_Dana01_Eye`), `MI_Frank01_Eye` (Iris Radius 0.15, Pupil 0.73, Iris Brightness 0.15) and `MI_Grant01_Eye` (Pupil 0.80, Veins 1.2, Iris Specularity 0.68);
+  Frank and Grant share `T_David01_Eye`. Dana's Iris Scale is the first instance to override that parameter (the iris map is scaled about the centre by it).
+- `Iris Caustics` of 21.78 (Dana, Grant, Joyce, Kate, Nathan, Victoria) is clamped to 1 by the shader, as before.
+- `Pupil Dilation` (x1.15) still applies only to instances using `T_Chloe01_Eye`.
+
+## EP1 animals (Birds, BlueJay, Butterfly, Doe, Dog, Rabbit, SeaGull, Squirrel) and standalone Skeleton assets
+- All eight skeletal meshes and nine physics assets (Doe has two: `CH_Doe_Physics` and `CH_Doe_PhysicsAsset`, identical contents) load with the existing parsers; the physics assets
+  match their armatures 100% by bone name and sit inside the mesh bounds. Nothing new in the formats. Root bone is `Root` (Butterfly, Doe, Squirrel) or `Reference`
+  (Birds, BlueJay, SeaGull, Rabbit); `bConsiderForBounds` appears as an extra body property and is ignored.
+- Box sizes are full lengths, same as for Max: Doe's limb boxes match the extent of the vertices skinned to the bone to within a few percent. Several body boxes
+  (Head, Hips; the Dog's single Hips box is 1.55 x 1.06 x 0.79 m for a 1.2 m long dog) are simply loose in the game data and are imported as they are.
+- Most animal physics assets are tiny: Birds / BlueJay / Butterfly / SeaGull have one body (Hips or Root) and 3-11 constraints, Rabbit 2 bodies, Squirrel 3, Dog 1 body and 31 constraints, Doe 25 bodies and 33 constraints.
+- Standalone `Skeleton` assets (`CH_Doe_Skeleton`) now import as an armature (reference pose from the asset; matches the mesh's own armature to 0.1 mm).
+- The mesh materials (`MI_Doe01`, `MI_Dog01_Body`, ...) were not among the uploads, so the meshes import with the grey fallback material until those files are in the Content folder.
