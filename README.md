@@ -69,6 +69,8 @@ Select a `*_Physics.uasset` (e.g. `CH_Max_Physics`, `CH_Gen_L_Physics`) in the s
 |---|---|---|
 | Content Folder / Texture Folder | – | As for meshes (empty = add-on preferences, then auto-detect) |
 | Split Mesh | One Object | One Object / By Material / By Triangle Set (Section) |
+| Decode Textures In Parallel | on | Decode a character's `.uasset` textures on several threads before building materials |
+| Bake Hair Root Occlusion | on | The geometric occlusion that darkens hair roots (about 0.5 s per character); off = flat hair |
 | Physics: Collision Bodies | on | Create the physics asset's collision shapes |
 | Physics: Constraints | on | Create an empty per joint |
 | Physics: Skeleton | Use Scene Armature | Attach to a matching armature, or always rebuild one from the constraints |

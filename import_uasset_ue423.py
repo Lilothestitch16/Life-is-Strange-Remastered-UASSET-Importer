@@ -889,31 +889,56 @@ def extract_mesh(pkg, exp, skeletal):
 # Texture2D decoding (cooked UE 4.23: BC1/BC3/BC5/BGRA8)
 # ==========================================================================
 
-def _rgb565(c):
-    r = ((c >> 11) & 31).astype(np.float32) * (255.0 / 31)
-    g = ((c >> 5) & 63).astype(np.float32) * (255.0 / 63)
-    b = (c & 31).astype(np.float32) * (255.0 / 31)
-    return np.stack([r, g, b], axis=-1)
+def _expand565(c):
+    """RGB565 uint16 -> (n, 3) int16, bit replication (identical to round(v * 255 / max))."""
+    r = (c >> 11) & 31
+    g = (c >> 5) & 63
+    b = c & 31
+    return np.stack([(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)], axis=-1).astype(np.int16)
+
+
+_SHIFTS16 = (2 * np.arange(16, dtype=np.uint32))
+_BC_CHUNK = 1 << 16                    # blocks per chunk: keeps temporaries in cache and memory small
+
 
 def _bc1(blocks, force_opaque4=False):
-    """blocks: (n,8) uint8 -> (n,16,4) uint8 RGBA"""
+    """blocks: (n,8) uint8 -> (n,16,4) uint8 RGBA (integer maths, processed in chunks)"""
+    n = len(blocks)
+    out = np.empty((n, 16, 4), np.uint8)
+    for a in range(0, n, _BC_CHUNK):
+        out[a:a + _BC_CHUNK] = _bc1_chunk(blocks[a:a + _BC_CHUNK], force_opaque4)
+    return out
+
+
+def _bc1_chunk(blocks, force_opaque4):
     n = len(blocks)
     c0 = blocks[:, 0].astype(np.uint16) | (blocks[:, 1].astype(np.uint16) << 8)
     c1 = blocks[:, 2].astype(np.uint16) | (blocks[:, 3].astype(np.uint16) << 8)
-    p0, p1 = _rgb565(c0), _rgb565(c1)
-    pal = np.zeros((n, 4, 4), np.float32)
+    p0, p1 = _expand565(c0), _expand565(c1)
+    pal = np.empty((n, 4, 4), np.uint8)
     pal[:, :, 3] = 255
     pal[:, 0, :3], pal[:, 1, :3] = p0, p1
-    four = (c0 > c1) | force_opaque4
-    pal[:, 2, :3] = np.where(four[:, None], (2 * p0 + p1) / 3, (p0 + p1) / 2)
-    pal[:, 3, :3] = np.where(four[:, None], (p0 + 2 * p1) / 3, 0)
-    pal[:, 3, 3] = np.where(four, 255, 0)
+    four = ((c0 > c1) | bool(force_opaque4))[:, None]
+    s = p0 + p1
+    half = (s >> 1) + ((s & 1) & ((s >> 1) & 1))          # (p0 + p1) / 2, ties to even like np.rint
+    pal[:, 2, :3] = np.where(four, (2 * p0 + p1 + 1) // 3, half)
+    pal[:, 3, :3] = np.where(four, (p0 + 2 * p1 + 1) // 3, 0)
+    pal[:, 3, 3] = np.where(four[:, 0], 255, 0)
     bits = np.ascontiguousarray(blocks[:, 4:8]).view('<u4')[:, 0]
-    idx = (bits[:, None] >> (2 * np.arange(16, dtype=np.uint32))) & 3
-    return np.clip(np.rint(pal[np.arange(n)[:, None], idx]), 0, 255).astype(np.uint8)
+    idx = ((bits[:, None] >> _SHIFTS16) & 3).astype(np.intp)
+    return pal[np.arange(n)[:, None], idx]
+
 
 def _bc4(blocks):
     """blocks: (n,8) uint8 -> (n,16) uint8"""
+    n = len(blocks)
+    out = np.empty((n, 16), np.uint8)
+    for a in range(0, n, _BC_CHUNK):
+        out[a:a + _BC_CHUNK] = _bc4_chunk(blocks[a:a + _BC_CHUNK])
+    return out
+
+
+def _bc4_chunk(blocks):
     n = len(blocks)
     a0 = blocks[:, 0].astype(np.float32)
     a1 = blocks[:, 1].astype(np.float32)
@@ -926,11 +951,13 @@ def _bc4(blocks):
     # 6-value mode: entries 6,7 are 0 and 255
     pal[:, 6] = np.where(gt, pal[:, 6], 0.0)
     pal[:, 7] = np.where(gt, pal[:, 7], 255.0)
+    pal8 = np.clip(np.rint(pal), 0, 255).astype(np.uint8)
     raw = np.zeros((n, 8), np.uint8)
     raw[:, :6] = blocks[:, 2:8]
     bits = np.ascontiguousarray(raw).view('<u8')[:, 0]
-    idx = ((bits[:, None] >> (3 * np.arange(16, dtype=np.uint64))) & 7).astype(np.int64)
-    return np.clip(np.rint(pal[np.arange(n)[:, None], idx]), 0, 255).astype(np.uint8)
+    idx = ((bits[:, None] >> np.arange(0, 48, 3, dtype=np.uint64)) & 7).astype(np.intp)
+    return pal8[np.arange(n)[:, None], idx]
+
 
 def _assemble(px, w, h, ch):
     bx, by = max(1, (w + 3) // 4), max(1, (h + 3) // 4)
@@ -959,10 +986,13 @@ def decode_pixels(fmt, w, h, data):
     if fmt == "PF_BC5":
         blk = np.frombuffer(data, np.uint8, nb * 16).reshape(nb, 16)
         r, g = _bc4(blk[:, :8]), _bc4(blk[:, 8:])
-        x, y = r / 127.5 - 1.0, g / 127.5 - 1.0
-        z = np.sqrt(np.clip(1.0 - x * x - y * y, 0, 1))
-        out = np.stack([r, g, np.rint((z + 1) * 127.5).astype(np.uint8),
-                        np.full_like(r, 255)], axis=-1).astype(np.uint8)
+        out = np.empty(r.shape + (4,), np.uint8)
+        out[..., 0], out[..., 1], out[..., 3] = r, g, 255
+        for a in range(0, len(r), _BC_CHUNK):
+            x = r[a:a + _BC_CHUNK] / 127.5 - 1.0
+            y = g[a:a + _BC_CHUNK] / 127.5 - 1.0
+            z = np.sqrt(np.clip(1.0 - x * x - y * y, 0, 1))
+            out[a:a + _BC_CHUNK, :, 2] = np.rint((z + 1) * 127.5)
         return _assemble(out, w, h, 4)
     if fmt == "PF_B8G8R8A8":
         a = np.frombuffer(data, np.uint8, w * h * 4).reshape(h, w, 4)
@@ -1213,6 +1243,7 @@ class Ctx:
         self.texture_dir = texture_dir if texture_dir and os.path.isdir(texture_dir) else ""
         self._tex_index = None
         self.pkg_cache = {}
+        self.prefetched = {}
         self.mat_cache = {}
         self.missing_textures = set()
         self.missing_parents = set()
@@ -1461,7 +1492,7 @@ class Ctx:
         if not pkg:
             return None
         try:
-            res = decode_texture_package(pkg, f, with_raw=True)
+            res = self.prefetched.pop(tname, None) or decode_texture_package(pkg, f, with_raw=True)
         except Exception as e:
             print("[uasset] texture %s: %s" % (tname, e))
             return None
@@ -1471,7 +1502,9 @@ class Ctx:
             self.export_texture(tname, res)
         w, h, rgba = res[:3]
         img = bpy.data.images.new(tname, w, h, alpha=True)
-        img.pixels.foreach_set((rgba[::-1].astype(np.float32) / 255.0).ravel())
+        buf = np.empty(rgba.shape, np.float32)
+        np.multiply(rgba[::-1], np.float32(1.0 / 255.0), out=buf)
+        img.pixels.foreach_set(buf.ravel())
         img.update()
         try:
             img.pack()
@@ -3261,8 +3294,9 @@ EYE_PRESETS = {
         'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
 }
 
-def materials_for_slots(ctx, pkg, slots, opt=None):
-    result = []
+def _slot_materials(ctx, pkg, slots, opt):
+    """Resolve every slot to (cache key, material name, package ref) with the engine-quirk substitutions."""
+    out = []
     bag_done = False
     for s in slots:
         res = pkg.resolve(s["ref"]) if s["ref"] else None
@@ -3289,21 +3323,73 @@ def materials_for_slots(ctx, pkg, slots, opt=None):
             else:
                 name = "MM_EyeShadow"
                 res = {"package": "/Game/SirenBaseMaterials/Character/MM_EyeShadow", "name": "MM_EyeShadow"}
-        key = (res["package"] if res else None, name)
+        out.append(((res["package"] if res else None, name), name, res))
+    return out
+
+
+def prefetch_textures(ctx, params_list):
+    """Decode the .uasset textures the given materials use in a thread pool (numpy releases the GIL), so the node building
+    that follows finds them ready. Textures that exist as image files, are already loaded, or are missing are skipped."""
+    todo = {}
+    for params in params_list:
+        for tname, tpkg in ((v[0], v[1]) for v in (params or {}).get("tex", {}).values() if v):
+            if tname in todo or tname in ctx.prefetched or bpy.data.images.get(tname) is not None:
+                continue
+            f = ctx.find_package_file(tpkg) if tpkg else None
+            if not f or ctx.find_image(tname, tpkg):
+                continue
+            todo[tname] = f
+    if len(todo) < 2:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    want_raw = bool(ctx.export_dir)
+
+    def work(item):
+        tname, f = item
+        try:
+            pk = Package(f)
+            return tname, f, pk, decode_texture_package(pk, f, with_raw=want_raw)
+        except Exception:
+            return tname, f, None, None
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4, len(todo))) as ex:
+        for tname, f, pk, res in ex.map(work, list(todo.items())):
+            if pk is not None:
+                ctx.pkg_cache.setdefault(f, pk)
+            if res is not None:
+                ctx.prefetched[tname] = res
+
+
+def materials_for_slots(ctx, pkg, slots, opt=None):
+    items = _slot_materials(ctx, pkg, slots, opt)
+    params_by_key = {}
+    for key, name, res in items:                     # pass 1: parameters (cheap)
+        if key in ctx.mat_cache or key in params_by_key:
+            continue
+        params = None
+        if res and res["package"]:
+            try:
+                params = ctx.material_params(res["package"], res["name"])
+            except Exception as e:
+                print("[uasset] material %s: %s" % (name, e))
+        if params is None and name.lower() in EYE_PRESETS:
+            import copy
+            params = copy.deepcopy(EYE_PRESETS[name.lower()])
+            ctx.substituted.add("%s: file not found, built-in eye preset used" % name)
+        if params is None:
+            ctx.missing_materials.add(name)
+        params_by_key[key] = params
+    if getattr(opt, "parallel_textures", True):
+        try:
+            ctx._find_by_name("")                    # build the file indexes before the worker threads read them
+            ctx.find_image("", "")
+            prefetch_textures(ctx, params_by_key.values())
+        except Exception as e:
+            print("[uasset] texture prefetch failed (decoding on demand): %s" % e)
+    result = []
+    for key, name, res in items:                     # pass 2: build the node trees
         if key not in ctx.mat_cache:
-            params = None
-            if res and res["package"]:
-                try:
-                    params = ctx.material_params(res["package"], res["name"])
-                except Exception as e:
-                    print("[uasset] material %s: %s" % (name, e))
-            if params is None and name.lower() in EYE_PRESETS:
-                import copy
-                params = copy.deepcopy(EYE_PRESETS[name.lower()])
-                ctx.substituted.add("%s: file not found, built-in eye preset used" % name)
-            if params is None:
-                ctx.missing_materials.add(name)
-            ctx.mat_cache[key] = build_material(ctx, name, params)
+            ctx.mat_cache[key] = build_material(ctx, name, params_by_key.get(key))
         result.append(ctx.mat_cache[key])
     return result
 
@@ -3382,17 +3468,31 @@ def build_armature(name, skel, scale):
 
 
 def apply_weights(obj, bone_names, bones, weights):
+    """Vertex groups from per-vertex (bone, weight) influences. Influences of the same bone on a vertex are summed; all
+    vertices of one bone that share a weight are added with a single call."""
     N, k = bones.shape
-    w = weights.astype(np.int32)
-    for bi, bname in enumerate(bone_names):
-        sel = (bones == bi) & (w > 0)
-        rows = np.nonzero(sel.any(axis=1))[0]
-        if not len(rows):
-            continue
-        total = np.minimum(np.where(sel, w, 0).sum(axis=1)[rows], 255)
-        vg = obj.vertex_groups.new(name=_bname(bname))
-        for wv in np.unique(total):
-            vg.add(rows[total == wv].tolist(), float(wv) / 255.0, 'REPLACE')
+    w = weights.astype(np.int64).ravel()
+    vi = np.repeat(np.arange(N, dtype=np.int64), k)
+    bi = bones.astype(np.int64).ravel()
+    m = w > 0
+    if not m.any():
+        return
+    key = bi[m] * N + vi[m]
+    uk, inv = np.unique(key, return_inverse=True)
+    tot = np.minimum(np.bincount(inv, weights=w[m]).astype(np.int64), 255)
+    ub, uv = uk // N, uk % N
+    order = np.lexsort((tot, ub))                     # by bone, then weight
+    ub, uv, tot = ub[order], uv[order], tot[order]
+    cut = np.nonzero((np.diff(ub) != 0) | (np.diff(tot) != 0))[0] + 1
+    starts = np.concatenate(([0], cut))
+    ends = np.concatenate((cut, [len(ub)]))
+    groups = {}
+    for s_, e_ in zip(starts.tolist(), ends.tolist()):
+        b_ = int(ub[s_])
+        vg = groups.get(b_)
+        if vg is None:
+            vg = groups[b_] = obj.vertex_groups.new(name=_bname(bone_names[b_]))
+        vg.add(uv[s_:e_].tolist(), float(tot[s_]) / 255.0, 'REPLACE')
 
 
 def _hair_occlusion(verts, faces, tri_mat, mats):
@@ -3954,6 +4054,8 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report, allow_split=True):
     elif opt.import_materials:
         report({'INFO'}, "%s: material slots not located" % exp["name"])
 
+    if not getattr(opt, "hair_occlusion", True):
+        md["_occ"] = None
     mode = getattr(opt, "split_mode", "NONE") if allow_split else "NONE"
     groups = split_groups(md, bl_mats, mode) if mode != "NONE" else []
     if mode != "NONE" and not groups:
@@ -4368,6 +4470,14 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
                 "(a material can own several sections)")],
         description="Split the imported StaticMesh / SkeletalMesh into several objects. All parts share the armature "
                     "and keep skin weights, UVs, normals and materials. Not used for level (.umap) imports")
+    parallel_textures: BoolProperty(
+        name="Decode Textures In Parallel", default=True,
+        description="Decode a character's .uasset textures on several threads before building its materials (faster). "
+                    "Turn off if you run into memory trouble with many 4K textures")
+    hair_occlusion: BoolProperty(
+        name="Bake Hair Root Occlusion", default=True,
+        description="Bake the geometric occlusion that darkens the hair roots (about half a second per character; "
+                    "off = flat hair colour)")
     physics_bodies: BoolProperty(
         name="Physics: Collision Bodies", default=True,
         description="PhysicsAsset: create the collision shapes (wire boxes, spheres, capsules) as children of their bones")
@@ -4636,7 +4746,9 @@ class IMPORT_OT_uasset_texture(bpy.types.Operator, ImportHelper):
             old.name = name + "_old"
             old = None
         img = old or bpy.data.images.new(name, w, h, alpha=True)
-        img.pixels.foreach_set((rgba[::-1].astype(np.float32) / 255.0).ravel())
+        buf = np.empty(rgba.shape, np.float32)
+        np.multiply(rgba[::-1], np.float32(1.0 / 255.0), out=buf)
+        img.pixels.foreach_set(buf.ravel())
         img.update()
         comp = str(props.get("CompressionSettings"))
         linear = props.get("SRGB", True) is False or comp.endswith(("TC_Normalmap", "TC_Masks"))
