@@ -1,11 +1,11 @@
 bl_info = {
     "name": "UE 4.23 .uasset Importer (Life is Strange Remastered)",
     "author": "community",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (2, 93, 0),
     "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23) and Unreal Texture / Material (.uasset)",
-    "description": "Imports StaticMesh / SkeletalMesh and .umap levels from cooked UE4.23 packages "
-                   "with armature, skin weights, materials, lights and volumes",
+    "description": "Imports StaticMesh / SkeletalMesh (optionally split by material or section), PhysicsAsset "
+                   "and .umap levels from cooked UE4.23 packages with armature, skin weights, materials, lights and volumes",
     "category": "Import-Export",
 }
 
@@ -2809,6 +2809,11 @@ def _strand_image(ctx, tex):
     return img
 
 
+HAIR_ROOT_DARK = 0.85                         # root / occlusion darkening strength (0..1)
+HAIR_SPEC_SCALE = 0.5                         # UE hair spec is a narrow white lobe; Blender's broad highlight needs less
+HAIR_TT_MIX, HAIR_SAT, HAIR_VAL = 1.0, 1.0, 0.8      # sqrt-lobe mix, saturation, value (calibration)
+
+
 def build_hair_material(ctx, mat, params):
     """MM_Hair / MSM_Hair. The parent material is Opaque (no BlendMode, no opacity input survives the cook),
     so hair is solid geometry: no alpha cut-out."""
@@ -2828,21 +2833,18 @@ def build_hair_material(ctx, mat, params):
         nt.links.new(uv, sepxyz.inputs[0])
         base = _nmix(nt, sepxyz.outputs["Y"], _nrgb(nt, "Root Color Tint", root[:3], (-800, -150)),
                      _nrgb(nt, "Tip Color Tint", tip[:3], (-800, -250)), (-500, 0))
-    # Desat (0.01) alone cannot explain the game's muted look: the cooked hair maps are strongly saturated
-    # (Chloe child 190,115,57) but appear brown in game. Empirical calibration, editable on the
-    # "Hair Saturation / Hair Value" node: saturation x0.92 (linear HSV, about x0.72 as seen), value x0.88.
+    # Colour: the game's base-pass shader writes BaseColor = clamp(lerp(map, luma, Desat)) and the hair lighting then uses
+    # it as   diffuse x (1 - Scatter)  +  sqrt(BaseColor) x Scatter x (TT lobe)  +  white R lobe  +  BaseColor^(0.8 / cos) x
+    # second specular (TRT) (decompiled MM_Hair pixel shader, FORMAT_NOTES.md "Max's hair"). Scatter = clamp(Scatter Weight x strand).
+    # The maps are dark, saturated orange-browns (Max 82,51,25) and the transmitted lobe takes their square root, which is
+    # why the hair looks light and muted in game; Blender's Principled BSDF has no such lobe, so the base colour fed to it is
+    # lerp(BaseColor, sqrt(BaseColor), Scatter).
     desat = S("Desat", 0.0)
     # exact shader step first: colour = clamp(lerp(colour, dot(colour, (0.3, 0.59, 0.11)), Desat), 0, 1)
     luma = _nvec(nt, 'DOT_PRODUCT', base, (0.3, 0.59, 0.11), (-700, 300))
     base = _nmix(nt, _nvalue(nt, "Desat", desat, (-700, 200)), base, _nvec(nt, 'SCALE', (1.0, 1.0, 1.0), luma, (-500, 300)),
                  (-300, 300))
-    hs = nt.nodes.new("ShaderNodeHueSaturation")
-    hs.label, hs.name, hs.location = "Hair Saturation / Value (calibrated)", "Hair Calibration", (-100, 300)
-    _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Saturation (calibration)", 0.92, (-300, 200)))
-    hs.inputs["Value"].default_value = 0.88
-    nt.links.new(base, hs.inputs["Color"])
-    base = hs.outputs["Color"]
-    nt.links.new(base, bsdf.inputs["Base Color"])
+    hair_base = base
 
     # Strand map (TX_DefaultHair_Strand_M): vertical streaks, mean 0.43. MM_Hair samples it per channel with its
     # own tiling (Tile Strand UVs (X)) and exponent (Strand Power (X)), gated by 'Enable Strand Map for X'.
@@ -2933,10 +2935,36 @@ def build_hair_material(ctx, mat, params):
             nt.links.new(tn.outputs["Tangent"], tg)
     # Scatter Weight (MSM_Hair 'Metallic' pin): light transmitted through the strands -> soft warm sheen
     sc = S("Scatter Weight", 0.0)
+    st_c0 = strand("c", "Tile Strand UVs (Scatter)", "Strand Power (Scatter)", "Enable Strand Map for Scatter",
+                   (-1400, -1500))
+    if st_c0 is not None:
+        scat = _nmath(nt, 'MULTIPLY', st_c0, sc, clamp=True, loc=(-60, -1700))
+    else:
+        scat = min(max(sc, 0.0), 1.0)
+    tt = _nvec(nt, 'POWER', hair_base, (0.5, 0.5, 0.5), (-500, 300))
+    eff = _nmix(nt, _nmath(nt, 'MULTIPLY', scat, _nvalue(nt, "Scatter Mix (TT lobe)", HAIR_TT_MIX, (-300, 150)),
+                           loc=(-100, 150)), hair_base, tt, (100, 300))
+    hs = nt.nodes.new("ShaderNodeHueSaturation")
+    hs.label, hs.name, hs.location = "Hair Saturation / Value (calibration)", "Hair Calibration", (300, 300)
+    hs.inputs["Saturation"].default_value = HAIR_SAT
+    hs.inputs["Value"].default_value = HAIR_VAL
+    # Dark roots. The material has no root term (Max's instance has no AO Weight / AO map; the base-pass shader only outputs the
+    # colour above): the dark crown, parting and inner layers seen in game are the engine's ambient occlusion of the hair cards. The importer
+    # bakes a geometric occlusion of every hair vertex against the head, hat and other cards into the 'ue_hair_occ' attribute (0 open ..
+    # 1 occluded) and the material turns it into  1 - Root Darkening x smoothstep(occlusion).
+    mat["ue_hair"] = True
+    occ_n = nt.nodes.new("ShaderNodeAttribute")
+    occ_n.attribute_type, occ_n.attribute_name, occ_n.location = 'GEOMETRY', "ue_hair_occ", (300, 560)
+    r_str = _nvalue(nt, "Root Darkening", HAIR_ROOT_DARK, (100, 560))
+    occ_s = _nrange(nt, occ_n.outputs["Fac"], 0.0, 1.0, 0.0, 1.0, smooth=True, loc=(500, 560))
+    ramp = _nmath(nt, 'SUBTRACT', 1.0, _nmath(nt, 'MULTIPLY', occ_s, r_str, loc=(700, 560)), clamp=True, loc=(900, 500))
+    _expose(mat, r_str)
+    rooted = _nvec(nt, 'SCALE', eff, ramp, (500, 300))
+    nt.links.new(rooted, hs.inputs["Color"])
+    nt.links.new(hs.outputs["Color"], bsdf.inputs["Base Color"])
     shw, sht = _bsdf_in(bsdf, "Sheen Weight", "Sheen"), _bsdf_in(bsdf, "Sheen Tint")
     if shw is not None and sc > 0:
-        st_c = strand("c", "Tile Strand UVs (Scatter)", "Strand Power (Scatter)", "Enable Strand Map for Scatter",
-                      (-1400, -1500))
+        st_c = st_c0
         if st_c is not None:
             # strand factor averages 0.43, so /0.43 keeps the previously calibrated mean sheen
             nt.links.new(_nmath(nt, 'MULTIPLY', st_c, min(sc * 0.08, 0.5) / 0.43, clamp=True, loc=(-60, -1500)), shw)
@@ -2946,6 +2974,16 @@ def build_hair_material(ctx, mat, params):
             sht.default_value = (1.0, 1.0, 1.0, 1.0)   # neutral: a warm tint made light hair far too orange
         elif sht is not None:
             sht.default_value = 0.0
+    # the occlusion dims the reflections as well: multiply the specular level by the same root ramp
+    spec_in = _bsdf_in(bsdf, "Specular", "Specular IOR Level")
+    if spec_in is not None:
+        link = next((l for l in nt.links if l.to_socket == spec_in), None)
+        if link is not None:
+            src = link.from_socket
+            nt.links.remove(link)
+        else:
+            src = spec_in.default_value
+        nt.links.new(_nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', src, ramp, loc=(1300, -1100)), HAIR_SPEC_SCALE, loc=(1500, -1100)), spec_in)
     return mat
 
 
@@ -3173,6 +3211,56 @@ def _bag_material_ref(ctx, pkg, slots):
     return None
 
 
+# Eye instances decoded from the game files (MI_*_Eye on MM_Eye, same shader permutation). Used when the instance .uasset is
+# not found under the Content folder; scalars are in the order of the MM_Eye parameter list. (scalar, vector, texture package)
+EYE_PRESETS = {
+    'mi_max01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 0.8, 'Iris Caustics': 1.0, 'Iris Depth': 0.9, 'Iris Env. Weight': 0.3, 'Iris Radius': 0.16, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.68, 'Limbus Falloff': 4.0, 'Limbus Scale': 1.8, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.72, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.9, 'Sclera Env. Weight': 0.12, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.345133, 'Sclera Shadow Radius': 0.38, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.453125, 0.391507, 0.391507, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Max01_Eye', '/Game/Char/Max/Tex/Max01/T_Max01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_chloe01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 1.0, 'Iris Caustics': 0.2, 'Iris Depth': 0.9, 'Iris Env. Weight': 0.15, 'Iris Radius': 0.168, 'Iris Roughness': 0.05, 'Iris Scale': 1.0, 'Iris Specularity': 0.676, 'Limbus Falloff': 4.175219, 'Limbus Scale': 1.8, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.68, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.7, 'Sclera Env. Weight': 0.15, 'Sclera Rougness': 0.05, 'Sclera Shadow Hardness': 0.5, 'Sclera Shadow Radius': 0.39, 'Sclera Specularity': 0.35, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.55, 0.532811, 0.532811, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Chloe01_Eye', '/Game/Char/Chloe/Tex/Chloe01/T_Chloe01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_joyce01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 1.0, 'Iris Caustics': 21.783548, 'Iris Depth': 1.2, 'Iris Env. Weight': 0.3, 'Iris Radius': 0.175, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.68, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.8, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.73, 'Sclera Env. Weight': 0.3, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.3, 'Sclera Shadow Radius': 0.5, 'Sclera Specularity': 0.3, 'Veins Weight': 1.2},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.614583, 0.531358, 0.531358, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Chloe01_Eye', '/Game/Char/Chloe/Tex/Chloe01/T_Chloe01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_david01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 0.3, 'Iris Caustics': 0.276744, 'Iris Depth': 1.2, 'Iris Env. Weight': 0.3, 'Iris Radius': 0.16, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.3, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.75, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.65, 'Sclera Env. Weight': 0.3, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.345133, 'Sclera Shadow Radius': 0.38, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.65625, 0.591309, 0.591309, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_David01_Eye', '/Game/Char/David/Tex/David01/T_David01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_william01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 1.0, 'Iris Caustics': 21.783548, 'Iris Depth': 1.2, 'Iris Env. Weight': 0.3, 'Iris Radius': 0.16, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.68, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.8, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.6, 'Sclera Env. Weight': 0.3, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.345133, 'Sclera Shadow Radius': 0.38, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.614583, 0.531358, 0.531358, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Max01_Eye', '/Game/Char/Max/Tex/Max01/T_Max01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_warren01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 0.3, 'Iris Caustics': 21.783548, 'Iris Depth': 1.2, 'Iris Env. Weight': 0.1, 'Iris Radius': 0.165, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.68, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.8, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.5, 'Sclera Env. Weight': 0.1, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.5, 'Sclera Shadow Radius': 0.39, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.614583, 0.531358, 0.531358, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_David01_Eye', '/Game/Char/David/Tex/David01/T_David01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_nathan01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 1.0, 'Iris Caustics': 21.783548, 'Iris Depth': 1.2, 'Iris Env. Weight': 0.3, 'Iris Radius': 0.16, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.68, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.8, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.6, 'Sclera Env. Weight': 0.3, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.345133, 'Sclera Shadow Radius': 0.38, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.614583, 0.531358, 0.531358, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Chloe01_Eye', '/Game/Char/Chloe/Tex/Chloe01/T_Chloe01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_victoria01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 0.737292, 'Iris Caustics': 21.783548, 'Iris Depth': 1.2, 'Iris Env. Weight': 1.0, 'Iris Radius': 0.185, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.680952, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 1.0, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.7, 'Sclera Env. Weight': 1.0, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.345133, 'Sclera Shadow Radius': 0.38, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.703125, 0.681151, 0.681151, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Kate01_Eye', '/Game/Char/Kate/Tex/Kate01/T_Kate01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+    'mi_kate01_eye': {
+        'scalar': {'AO Weight': 0.6, 'Eye Redness Hardness': 0.06, 'Eye Redness Radius ': 0.314, 'Flatten Normal': 0.95, 'Iris Brightness': 0.8, 'Iris Caustics': 21.783548, 'Iris Depth': 1.2, 'Iris Env. Weight': 0.1, 'Iris Radius': 0.185, 'Iris Roughness': 0.1, 'Iris Scale': 1.0, 'Iris Specularity': 0.680952, 'Limbus Falloff': 3.757128, 'Limbus Scale': 2.087049, 'Normal UV Scale': 2.4, 'Pupil Scale': 0.9, 'RefractionDepthBias': 0.0, 'Sclera Brightness': 0.77, 'Sclera Env. Weight': 0.1, 'Sclera Rougness': 0.1, 'Sclera Shadow Hardness': 0.345133, 'Sclera Shadow Radius': 0.38, 'Sclera Specularity': 0.3, 'Veins Weight': 0.6},
+        'vec': {'Env. Rotation Axis': (0.0, 0.0, 1.0, 1.0), 'Eye Redness Color': (0.46875, 0.020902, 0.0, 1.0), 'Sclera Color': (0.583333, 0.565103, 0.565103, 1.0), 'Sclera Shadow Color': (0.23, 0.083042, 0.031906, 1.0)},
+        'tex': {'Env. Map': ('TX_FX_EyeHighlights_SixPoint_ENV', '/Game/SirenBaseMaterials/DefaultTextures/TX_FX_EyeHighlights_SixPoint_ENV'), 'Iris Base Color Map': ('T_Kate01_Eye', '/Game/Char/Kate/Tex/Kate01/T_Kate01_Eye'), 'Normal Map': ('TX_DefaultEye_Wet_N', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Wet_N'), 'Sclera Base Color Map': ('TX_DefaultEye_Sclera_BC', '/Game/SirenBaseMaterials/DefaultTextures/TX_DefaultEye_Sclera_BC')},
+        'static': {'Use Secondary Environment': True, 'Enable Eye Redness': False}, 'shading': 'MSM_Eye', 'root': 'MM_Eye', 'twosided': False, 'blend': 'BLEND_Opaque', 'clip': 0.33329999446868896},
+}
+
 def materials_for_slots(ctx, pkg, slots, opt=None):
     result = []
     bag_done = False
@@ -3209,6 +3297,10 @@ def materials_for_slots(ctx, pkg, slots, opt=None):
                     params = ctx.material_params(res["package"], res["name"])
                 except Exception as e:
                     print("[uasset] material %s: %s" % (name, e))
+            if params is None and name.lower() in EYE_PRESETS:
+                import copy
+                params = copy.deepcopy(EYE_PRESETS[name.lower()])
+                ctx.substituted.add("%s: file not found, built-in eye preset used" % name)
             if params is None:
                 ctx.missing_materials.add(name)
             ctx.mat_cache[key] = build_material(ctx, name, params)
@@ -3303,62 +3395,101 @@ def apply_weights(obj, bone_names, bones, weights):
             vg.add(rows[total == wv].tolist(), float(wv) / 255.0, 'REPLACE')
 
 
-def _add_root_tip_attribute(mesh, verts, faces, tri_mat, mats):
-    """Per-vertex 'ue_root_tip' (0 = root at the scalp, 1 = tip) for hair slots. Cooked hair maps are flat
-    colours; the game's root-to-tip gradient is not recoverable, so it is estimated from the distance of each
-    hair vertex to the middle of the head (roots hug the scalp, tips hang away from it)."""
+def _hair_occlusion(verts, faces, tri_mat, mats):
+    """Per-vertex hair occlusion (0 = open, 1 = most occluded) for the hair slots: geometric ambient occlusion of every hair
+    vertex against the whole character mesh (scalp, hat, other cards), a stand-in for the engine's screen-space occlusion that
+    darkens the roots, parting and inner layers in game. The hair material multiplies colour and specular by it.
+    Returns a float32 array (one value per vertex) or None."""
     try:
+        from mathutils.bvhtree import BVHTree
+        from mathutils import Vector
         hair_slots = [i for i, m in enumerate(mats) if m is not None and m.get("ue_hair")]
         sel = np.isin(np.clip(tri_mat, 0, len(mats) - 1), hair_slots)
         vi = np.unique(faces[sel].ravel())
         if len(vi) < 8:
-            return
-        pts = verts[vi]
-        zmin, zmax = float(pts[:, 2].min()), float(pts[:, 2].max())
-        centre = np.array([pts[:, 0].mean(), pts[:, 1].mean(), zmin + 0.62 * (zmax - zmin)])
-        d = np.linalg.norm(pts - centre, axis=1)
-        lo, hi = np.percentile(d, 5), np.percentile(d, 95)
-        tip = np.clip((d - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
-        arr = np.full(len(verts), 0.5, np.float32)
-        arr[vi] = tip
-        attr = mesh.attributes.new("ue_root_tip", 'FLOAT', 'POINT')
-        attr.data.foreach_set("value", arr)
+            return None
+        tree = BVHTree.FromPolygons([tuple(v) for v in verts.tolist()], [tuple(f) for f in faces.tolist()], epsilon=1e-6)
+        n_dir, radius, eps = 20, 0.045, 0.0015                   # metres (the importer scales to Blender units)
+        k = np.arange(n_dir) + 0.5                               # Fibonacci sphere
+        z = 1 - 2 * k / n_dir
+        phi = k * np.pi * (3 - np.sqrt(5))
+        dirs = [Vector((float(np.sqrt(1 - zz * zz) * np.cos(ph)), float(np.sqrt(1 - zz * zz) * np.sin(ph)), float(zz)))
+                for zz, ph in zip(z, phi)]
+        occ = np.zeros(len(verts), np.float32)
+        for i in vi:
+            o = Vector(verts[i].tolist())
+            hit = 0
+            for d in dirs:
+                r = tree.ray_cast(o + d * eps, d, radius)
+                if r[0] is not None:
+                    hit += 1
+            occ[i] = hit / n_dir
+        lo, hi = np.percentile(occ[vi], 5), np.percentile(occ[vi], 95)
+        occ[vi] = np.clip((occ[vi] - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+        return occ
     except Exception as e:
-        print("[uasset] hair root/tip attribute failed:", e)
+        print("[uasset] hair occlusion attribute failed:", e)
+        return None
 
 
-def build_object(name, md, scale, use_normals, bl_materials):
+def build_object(name, md, scale, use_normals, bl_materials, face_mask=None):
+    """Create one mesh object. face_mask (bool per triangle of md["faces"]) builds only those triangles (split import);
+    returns (object, vmap) where vmap lists the md vertex index of every new vertex (None = all, in order)."""
     # UE: left-handed, Z-up, cm  ->  Blender: right-handed, Z-up, m (mirror Y)
-    verts = md["pos"] * np.array([1, -1, 1], dtype=np.float32) * scale
-    faces = md["faces"]          # mirroring Y already flips handedness: keep UE winding (verified vs normals)
-    tri_mat = md["tri_mat"]
-    keep = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])
-    faces, tri_mat = faces[keep], tri_mat[keep]
+    verts_all = md["pos"] * np.array([1, -1, 1], dtype=np.float32) * scale
+    faces_all = md["faces"]      # mirroring Y already flips handedness: keep UE winding (verified vs normals)
+    keep0 = (faces_all[:, 0] != faces_all[:, 1]) & (faces_all[:, 1] != faces_all[:, 2]) & (faces_all[:, 0] != faces_all[:, 2])
+    faces, tri_mat = faces_all[keep0], md["tri_mat"][keep0]
+
+    occ = None
+    if bl_materials and any(m is not None and m.get("ue_hair") for m in bl_materials):
+        if "_occ" not in md:                    # computed once against the whole mesh, shared by the split parts
+            md["_occ"] = _hair_occlusion(verts_all, faces, tri_mat, bl_materials)
+        occ = md["_occ"]
+
+    vmap = None
+    verts = verts_all
+    if face_mask is not None:
+        sel = face_mask[keep0]
+        faces, tri_mat = faces[sel], tri_mat[sel]
+        vmap, inv = np.unique(faces.ravel(), return_inverse=True)
+        faces = inv.reshape(-1, 3)
+        verts = verts_all[vmap]
 
     mesh = bpy.data.meshes.new(name)
     mesh.from_pydata(verts.tolist(), [], faces.tolist())
     mesh.update()
 
     if bl_materials:
-        for m in bl_materials:
-            mesh.materials.append(m)
-        mi = np.clip(tri_mat, 0, len(bl_materials) - 1).astype(np.int32)
+        if face_mask is None:
+            for m in bl_materials:
+                mesh.materials.append(m)
+            mi = np.clip(tri_mat, 0, len(bl_materials) - 1).astype(np.int32)
+        else:                                   # only the materials this part uses
+            tm = np.clip(tri_mat, 0, len(bl_materials) - 1)
+            used = np.unique(tm)
+            for u in used:
+                mesh.materials.append(bl_materials[int(u)])
+            mi = np.searchsorted(used, tm).astype(np.int32)
         mesh.polygons.foreach_set("material_index", mi)
 
-    if bl_materials and any(m is not None and m.get("ue_hair") for m in bl_materials):
-        _add_root_tip_attribute(mesh, verts, faces, tri_mat, bl_materials)
+    if occ is not None:
+        attr = mesh.attributes.new("ue_hair_occ", 'FLOAT', 'POINT')
+        attr.data.foreach_set("value", occ if vmap is None else occ[vmap])
 
-    if md["uvs"] is not None:
+    uvs = md["uvs"] if (md["uvs"] is None or vmap is None) else md["uvs"][vmap]
+    if uvs is not None:
         layer = mesh.uv_layers.new(name="UVMap")
         loop_v = np.empty(len(mesh.loops), dtype=np.int64)
         mesh.loops.foreach_get("vertex_index", loop_v)
-        luv = md["uvs"][loop_v].copy()
+        luv = uvs[loop_v].copy()
         luv[:, 1] = 1.0 - luv[:, 1]
         layer.data.foreach_set("uv", luv.ravel())
 
     if use_normals and md["normals"] is not None:
         try:
-            n = md["normals"] * np.array([1, -1, 1], dtype=np.float32)
+            n = md["normals"] if vmap is None else md["normals"][vmap]
+            n = n * np.array([1, -1, 1], dtype=np.float32)
             ln = np.linalg.norm(n, axis=1, keepdims=True)
             ln[ln == 0] = 1
             n = n / ln
@@ -3371,7 +3502,42 @@ def build_object(name, md, scale, use_normals, bl_materials):
 
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
-    return obj
+    return obj, vmap
+
+
+def split_groups(md, bl_mats, mode):
+    """Face masks for the split import. mode 'MATERIAL': one group per distinct material (slots that share a material are
+    merged); 'SECTION': one group per render section (the engine's triangle sets / draw calls).
+    Returns [(label, mask)], or [] when there is only one group (nothing to split)."""
+    faces = md["faces"]
+    nt = len(faces)
+    tm = md["tri_mat"]
+    groups = []
+    if mode == "SECTION" and md.get("sections"):
+        for k, s in enumerate(md["sections"]):
+            a = s["first"] // 3
+            mask = np.zeros(nt, bool)
+            mask[a:a + s["tris"]] = True
+            mat = ""
+            if bl_mats and 0 <= s["mat"] < len(bl_mats) and bl_mats[s["mat"]] is not None:
+                mat = bl_mats[s["mat"]].name
+            elif md["slots"] and 0 <= s["mat"] < len(md["slots"]):
+                mat = md["slots"][s["mat"]].get("slot", "")
+            groups.append(("Sec%02d%s" % (k, "_" + mat if mat else ""), mask))
+    else:
+        slot_key = {}
+        for i in np.unique(tm):
+            i = int(i)
+            m = bl_mats[i] if bl_mats and 0 <= i < len(bl_mats) else None
+            if m is not None:
+                key, label = ("mat", m.name), m.name
+            else:
+                sn = md["slots"][i].get("slot", "") if md["slots"] and 0 <= i < len(md["slots"]) else ""
+                key, label = ("slot", i), sn or ("Mat%d" % i)
+            slot_key.setdefault(key, [label, []])[1].append(i)
+        for key, (label, slots) in slot_key.items():
+            groups.append((label, np.isin(tm, slots)))
+    return groups if len(groups) > 1 else []
 
 
 # ==========================================================================
@@ -3766,9 +3932,10 @@ def build_level(ctx, pkg, opt, report, import_mesh):
     return created
 
 
-def import_mesh_export(ctx, pkg, exp, cls, opt, report):
+def import_mesh_export(ctx, pkg, exp, cls, opt, report, allow_split=True):
     """Import one StaticMesh / SkeletalMesh export. Returns the list of created objects ([] on failure);
-    the first object without a parent is the one to place."""
+    the first object without a parent is the one to place. With opt.split_mode MATERIAL / SECTION the mesh becomes one
+    object per material / render section, all under the armature (skeletal) or an empty named like the mesh (static)."""
     skeletal = cls == "SkeletalMesh"
     try:
         md = extract_mesh(pkg, exp, skeletal)
@@ -3787,9 +3954,19 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report):
     elif opt.import_materials:
         report({'INFO'}, "%s: material slots not located" % exp["name"])
 
-    obj = build_object(exp["name"], md, opt.scale, opt.use_normals, bl_mats)
-    created = [obj]
+    mode = getattr(opt, "split_mode", "NONE") if allow_split else "NONE"
+    groups = split_groups(md, bl_mats, mode) if mode != "NONE" else []
+    if mode != "NONE" and not groups:
+        report({'INFO'}, "%s: only one %s, not split" % (exp["name"], "material" if mode == "MATERIAL" else "section"))
+    parts = []                                    # [(object, vmap)]
+    if groups:
+        for label, mask in groups:
+            parts.append(build_object("%s_%s" % (exp["name"], label), md, opt.scale, opt.use_normals, bl_mats, mask))
+    else:
+        parts.append(build_object(exp["name"], md, opt.scale, opt.use_normals, bl_mats))
+    created = [o for o, _ in parts]
 
+    arm = None
     if skeletal and opt.import_skeleton:
         skel = md["skeleton"]
         if skel is None:
@@ -3807,17 +3984,332 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report):
                                % (exp["name"], len(rig["extra"]), ", ".join(rig["extra"][:6])))
             arm = build_armature(exp["name"] + "_Armature", rig, opt.scale)
             created.append(arm)
-            if md["bones"] is not None:
-                # bone indices refer to the MESH skeleton; vertex groups are named by bone
-                m2r = rig.get("mesh_to_rig")
-                wn = [rig["names"][j] for j in m2r] if m2r else skel["names"]
-                apply_weights(obj, wn, md["bones"], md["weights"])
-            else:
+            if md["bones"] is None:
                 report({'WARNING'}, "%s: skin weights not found (armature only)" % exp["name"])
-            obj.parent = arm
-            mod = obj.modifiers.new("Armature", 'ARMATURE')
-            mod.object = arm
+            # bone indices refer to the MESH skeleton; vertex groups are named by bone
+            m2r = rig.get("mesh_to_rig")
+            wn = [rig["names"][j] for j in m2r] if m2r else skel["names"]
+            for obj, vmap in parts:
+                if md["bones"] is not None:
+                    if vmap is None:
+                        apply_weights(obj, wn, md["bones"], md["weights"])
+                    else:
+                        apply_weights(obj, wn, md["bones"][vmap], md["weights"][vmap])
+                obj.parent = arm
+                mod = obj.modifiers.new("Armature", 'ARMATURE')
+                mod.object = arm
+    if groups and arm is None:                    # several pieces and no armature: group them under an empty
+        root = bpy.data.objects.new(exp["name"], None)
+        bpy.context.collection.objects.link(root)
+        for obj, _ in parts:
+            obj.parent = root
+        created.insert(0, root)
     return created
+
+
+# ==========================================================================
+# Physics assets (PhysicsAsset: collision bodies per bone + constraints)
+# ==========================================================================
+def _ue_frame(pos, pri, sec):
+    """FConstraintInstance reference frame as a 4x4 (UE space): X = PriAxis, Z = SecAxis, Y = Sec x Pri."""
+    pos = np.array(pos if pos is not None else (0, 0, 0), float)
+    pri = np.array(pri if pri is not None else (1, 0, 0), float)
+    sec = np.array(sec if sec is not None else (0, 0, 1), float)
+    pri = pri / (np.linalg.norm(pri) or 1.0)
+    sec = sec / (np.linalg.norm(sec) or 1.0)
+    y = np.cross(sec, pri)
+    y = y / (np.linalg.norm(y) or 1.0)
+    M = np.eye(4)
+    M[:3, 0], M[:3, 1], M[:3, 2], M[:3, 3] = pri, y, sec, pos
+    return M
+
+
+def _ue_elem_matrix(el):
+    """Shape-to-bone transform (UE space, cm) of a collision element: translate(Center) * rotate(Rotation)."""
+    M = np.eye(4)
+    rot = el.get("Rotation")
+    if isinstance(rot, tuple) and len(rot) == 3:
+        M[:3, :3] = ue_rotator_matrix(*rot)
+    c = el.get("Center")
+    if isinstance(c, tuple) and len(c) == 3:
+        M[:3, 3] = c
+    return M
+
+
+def parse_physics_asset(pkg):
+    """-> {"name", "bodies": [{"bone", "shapes": [shape]}], "constraints": [{...}]} (UE space, cm) or None.
+    shape = {"type": box|sphere|sphyl|convex, "matrix": 4x4, ...dimensions}. Only boxes occur in Life is Strange's
+    character assets, spheres/capsules/convex hulls follow the engine's FKAggregateGeom layout."""
+    pa = next((e for e in pkg.exports if pkg.class_name(e) == "PhysicsAsset"), None)
+    if pa is None:
+        return None
+    out = {"name": pa["name"], "bodies": [], "constraints": []}
+    for exp in pkg.exports:
+        cls = pkg.class_name(exp)
+        if cls not in ("SkeletalBodySetup", "PhysicsConstraintTemplate"):
+            continue
+        r = Reader(pkg.data, exp["offset"])
+        props = read_tagged(pkg, r, exp["offset"] + exp["size"])
+        if cls == "SkeletalBodySetup":
+            geom = props.get("AggGeom") or {}
+            shapes = []
+            for el in geom.get("BoxElems") or []:
+                shapes.append({"type": "box", "matrix": _ue_elem_matrix(el),
+                               "size": (float(el.get("X", 0.0)), float(el.get("Y", 0.0)), float(el.get("Z", 0.0)))})
+            for el in geom.get("SphereElems") or []:
+                shapes.append({"type": "sphere", "matrix": _ue_elem_matrix(el), "radius": float(el.get("Radius", 0.0))})
+            for el in geom.get("SphylElems") or geom.get("CapsuleElems") or []:
+                shapes.append({"type": "sphyl", "matrix": _ue_elem_matrix(el),
+                               "radius": float(el.get("Radius", 0.0)), "length": float(el.get("Length", 0.0))})
+            for el in geom.get("ConvexElems") or []:
+                vd, idx = el.get("VertexData"), el.get("IndexData")
+                if not vd or not idx:
+                    continue                     # cooked collision keeps only the baked hull: nothing to show
+                shapes.append({"type": "convex", "matrix": np.eye(4), "verts": np.array(vd, float),
+                               "indices": np.array(idx, int).reshape(-1, 3)})
+            out["bodies"].append({"bone": str(props.get("BoneName", exp["name"])), "shapes": shapes,
+                                  "no_collision": "Disabled" in str(props.get("CollisionReponse", "")),
+                                  "name": exp["name"]})
+        else:
+            di = props.get("DefaultInstance") or {}
+            b1, b2 = di.get("ConstraintBone1"), di.get("ConstraintBone2")
+            if not b1 or not b2:
+                continue
+            out["constraints"].append({
+                "name": str(di.get("JointName") or exp["name"]), "bone1": str(b1), "bone2": str(b2),
+                "frame1": _ue_frame(di.get("Pos1"), di.get("PriAxis1"), di.get("SecAxis1")),
+                "frame2": _ue_frame(di.get("Pos2"), di.get("PriAxis2"), di.get("SecAxis2"))})
+    return out
+
+
+def physics_rig(pa):
+    """Skeleton implied by the constraints: bone2 is the parent of bone1 and Pos2 is the child joint's position in the
+    parent's space (the child bone's rest rotation relative to its parent is identity in these rigs, the constraint
+    frames only encode twist-axis choices). Root bones (never a child) get the engine's usual 'Reference' orientation
+    (Maya Y-up -> Z-up) when the joints spread vertically along Y instead of Z. Returns a skeleton dict for build_armature
+    plus the bones' UE-space world matrices."""
+    names, parents, loc = [], [], []
+    idx = {}
+
+    def add(n, par, p):
+        idx[n.lower()] = len(names)
+        names.append(n)
+        parents.append(par)
+        loc.append(p)
+
+    children = {c["bone1"].lower() for c in pa["constraints"]}
+    for c in pa["constraints"]:
+        if c["bone2"].lower() not in children and c["bone2"].lower() not in idx:
+            add(c["bone2"], -1, (0.0, 0.0, 0.0))
+    pending, progress = list(pa["constraints"]), True
+    while pending and progress:
+        progress, rest = False, []
+        for c in pending:
+            p = idx.get(c["bone2"].lower())
+            if c["bone1"].lower() in idx:
+                progress = True
+            elif p is None:
+                rest.append(c)
+            else:
+                add(c["bone1"], p, tuple(c["frame2"][:3, 3]))
+                progress = True
+        pending = rest
+    # bodies on bones that no constraint mentions hang off the first root
+    for b in pa["bodies"]:
+        if b["bone"].lower() not in idx:
+            add(b["bone"], 0 if names else -1, (0.0, 0.0, 0.0))
+    n = len(names)
+    G = [None] * n
+    for i in range(n):
+        L = np.eye(4)
+        L[:3, 3] = loc[i]
+        G[i] = G[parents[i]] @ L if parents[i] >= 0 else L
+    pts = np.array([g[:3, 3] for g in G]) if n else np.zeros((1, 3))
+    quat = np.zeros((n, 4), np.float32)
+    quat[:, 3] = 1.0
+    if n and (np.ptp(pts[:, 1]) > np.ptp(pts[:, 2])):     # lying along Y: stand it up like the engine's root bone does
+        s = math.sqrt(0.5)
+        for i in range(n):
+            if parents[i] < 0:
+                quat[i] = (-s, 0.0, 0.0, s)
+    return {"names": names, "parents": parents, "quat": quat,
+            "loc": np.array(loc, np.float32).reshape(-1, 3), "scale": np.ones((n, 3), np.float32)}
+
+
+def _outward(v, f):
+    """Reverse the face winding when the signed volume is negative (so normals point out of the shape)."""
+    v = np.asarray(v, float)
+    vol = 0.0
+    for t in f:
+        for k in range(1, len(t) - 1):
+            vol += np.dot(v[t[0]], np.cross(v[t[k]], v[t[k + 1]]))
+    return (v, [tuple(t[::-1]) for t in f]) if vol < 0 else (v, [tuple(t) for t in f])
+
+
+def _shape_mesh(sh, scale):
+    """Vertices (Blender units, shape-local, Y mirrored) and faces of a collision shape."""
+    v, f = _shape_mesh_raw(sh, scale)
+    return _outward(v, f)
+
+
+def _shape_mesh_raw(sh, scale):
+    mir = np.array([1.0, -1.0, 1.0])
+    if sh["type"] == "box":
+        h = np.array(sh["size"]) * 0.5
+        v = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float) * h
+        f = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+        return v * mir * scale, f
+    if sh["type"] in ("sphere", "sphyl"):
+        # a profile revolved around local Z: top pole -> top hemisphere -> cylinder -> bottom hemisphere -> bottom pole
+        r = sh["radius"]
+        half = sh.get("length", 0.0) * 0.5
+        rings, seg = 8, 16
+        prof = [(r * math.sin(math.pi * 0.5 * k / rings), half + r * math.cos(math.pi * 0.5 * k / rings))
+                for k in range(rings + 1)]
+        bottom = [(rr, -z) for rr, z in reversed(prof)]
+        if half <= 1e-9:
+            bottom = bottom[1:]                           # sphere: the two equators coincide
+        prof += bottom
+        prof[0] = (0.0, prof[0][1])
+        prof[-1] = (0.0, prof[-1][1])
+        v, f = [(0.0, 0.0, prof[0][1])], []
+        rows = []
+        for rr, z in prof[1:-1]:
+            rows.append(len(v))
+            v += [(rr * math.cos(2 * math.pi * j / seg), rr * math.sin(2 * math.pi * j / seg), z) for j in range(seg)]
+        v.append((0.0, 0.0, prof[-1][1]))
+        last = len(v) - 1
+        for j in range(seg):
+            f.append((0, rows[0] + (j + 1) % seg, rows[0] + j))
+        for a, b in zip(rows[:-1], rows[1:]):
+            for j in range(seg):
+                f.append((a + j, a + (j + 1) % seg, b + (j + 1) % seg, b + j))
+        for j in range(seg):
+            f.append((last, rows[-1] + j, rows[-1] + (j + 1) % seg))
+        v = np.array(v) * mir * scale
+        return v, f
+    v = np.array(sh["verts"]) * mir * scale
+    return v, [tuple(t) for t in sh["indices"].tolist()]
+
+
+def _bl_matrix_from_ue(M, scale):
+    return Matrix(ue_to_blender_matrix(np.asarray(M, float), scale).tolist())
+
+
+def _find_rig_armature(context, bone_names):
+    """Armature in the scene whose bones best match the physics bones (active first, then selected, then any)."""
+    want = {b.lower() for b in bone_names}
+    cands, seen = [], set()
+    for o in [context.view_layer.objects.active] + list(context.selected_objects) + list(context.scene.objects):
+        if o is not None and o.type == 'ARMATURE' and o.name not in seen:
+            seen.add(o.name)
+            cands.append(o)
+    best, best_frac = None, 0.0
+    for o in cands:
+        have = {b.name.lower() for b in o.data.bones}
+        frac = len(want & have) / max(1, len(want))
+        if frac > best_frac + 1e-9:
+            best, best_frac = o, frac
+    return (best, best_frac) if best_frac >= 0.6 else (None, best_frac)
+
+
+def _parent_to_bone(obj, arm, bone, world):
+    """Bone-parent obj so that it sits at 'world' now and follows the bone afterwards. Blender measures bone children from
+    the bone's tail, so the parent matrix is read back instead of assumed."""
+    obj.parent = arm
+    obj.parent_type = 'BONE'
+    obj.parent_bone = bone
+    obj.matrix_parent_inverse = Matrix.Identity(4)
+    obj.matrix_basis = Matrix.Identity(4)
+    bpy.context.view_layer.update()
+    obj.matrix_parent_inverse = obj.matrix_world.inverted()
+    obj.matrix_basis = world
+
+
+def build_physics(ctx_name, pa, opt, report):
+    """Create the bodies (wire-frame boxes / spheres / capsules / hulls) and constraints (empties) of a physics asset as
+    children of the matching bones. Returns the number of objects created."""
+    context = bpy.context
+    scale = opt.scale
+    bones = [b["bone"] for b in pa["bodies"]] + [c["bone1"] for c in pa["constraints"]] + \
+            [c["bone2"] for c in pa["constraints"]]
+    arm, frac = (None, 0.0)
+    if getattr(opt, "physics_skeleton", "AUTO") == "AUTO":
+        arm, frac = _find_rig_armature(context, bones)
+    built = False
+    if arm is None:
+        rig = physics_rig(pa)
+        arm = build_armature(pa["name"] + "_Skeleton", rig, scale)
+        arm["ue_note"] = "Skeleton rebuilt from the physics constraints (joint positions only)"
+        built = True
+        report({'INFO'}, "%s: no armature with matching bones found (best match %d%%): rebuilt a skeleton from the "
+                         "constraints" % (pa["name"], int(frac * 100)))
+    else:
+        report({'INFO'}, "%s: using armature '%s' (%d%% of the bones match)" % (pa["name"], arm.name, int(frac * 100)))
+    bmap = {b.name.lower(): b.name for b in arm.data.bones}
+
+    # an existing armature may use another scale: derive it from the constraint offsets
+    if not built:
+        ratios = []
+        for c in pa["constraints"]:
+            b1, b2 = bmap.get(c["bone1"].lower()), bmap.get(c["bone2"].lower())
+            d = float(np.linalg.norm(c["frame2"][:3, 3]))
+            if b1 and b2 and d > 1.0:
+                ratios.append((arm.data.bones[b1].matrix_local.translation -
+                               arm.data.bones[b2].matrix_local.translation).length / d)
+        if ratios:
+            est = float(np.median(ratios))
+            if not 0.67 < est / scale < 1.5:
+                report({'INFO'}, "%s: armature scale %.5g differs from the Scale option, using it for the shapes"
+                       % (pa["name"], est))
+                scale = est
+
+    coll = bpy.data.collections.new(pa["name"])
+    context.scene.collection.children.link(coll)
+    made = 0
+    missing = set()
+    if opt.physics_bodies:
+        for body in pa["bodies"]:
+            bn = bmap.get(body["bone"].lower())
+            if bn is None:
+                missing.add(body["bone"])
+                continue
+            Bw = arm.matrix_world @ arm.data.bones[bn].matrix_local
+            for k, sh in enumerate(body["shapes"]):
+                v, f = _shape_mesh(sh, scale)
+                me = bpy.data.meshes.new("%s.%s" % (pa["name"], bn))
+                me.from_pydata(v.tolist(), [], [tuple(x) for x in f])
+                me.update()
+                obj = bpy.data.objects.new("%s.%s%s" % (pa["name"], bn, "" if len(body["shapes"]) == 1 else ".%d" % (k + 1)), me)
+                coll.objects.link(obj)
+                obj.display_type = 'WIRE'
+                obj.hide_render = True
+                obj["ue_physics"] = "body"
+                obj["ue_bone"] = bn
+                obj["ue_shape"] = sh["type"]
+                if body["no_collision"]:
+                    obj["ue_collision_disabled"] = True
+                _parent_to_bone(obj, arm, bn, Bw @ _bl_matrix_from_ue(sh["matrix"], scale))
+                made += 1
+    if opt.physics_constraints:
+        for c in pa["constraints"]:
+            b1, b2 = bmap.get(c["bone1"].lower()), bmap.get(c["bone2"].lower())
+            if b1 is None or b2 is None:
+                missing.add(c["bone1"] if b1 is None else c["bone2"])
+                continue
+            obj = bpy.data.objects.new("%s.Joint.%s" % (pa["name"], c["name"]), None)
+            obj.empty_display_type = 'ARROWS'
+            obj.empty_display_size = 4.0 * scale
+            coll.objects.link(obj)
+            obj["ue_physics"] = "constraint"
+            obj["ue_bone1"] = b1                       # child (the bone the frame is attached to)
+            obj["ue_bone2"] = b2                       # parent
+            Bw = arm.matrix_world @ arm.data.bones[b1].matrix_local
+            _parent_to_bone(obj, arm, b1, Bw @ _bl_matrix_from_ue(c["frame1"], scale))
+            made += 1
+    if missing:
+        report({'WARNING'}, "%s: bones not in the armature (skipped): %s" % (pa["name"], ", ".join(sorted(missing)[:8])))
+    return made
 
 
 # ==========================================================================
@@ -3867,6 +4359,27 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         name="Use Full Skeleton Asset", default=True,
         description="Build the armature from the shared Skeleton asset (all bones, e.g. unused facial bones) "
                     "instead of only the bones stored in the mesh. Needs the Skeleton .uasset under the Content folder")
+    split_mode: EnumProperty(
+        name="Split Mesh", default="NONE",
+        items=[("NONE", "One Object", "Import the whole mesh as a single object"),
+               ("MATERIAL", "By Material", "One object per material (material slots that share a material are merged)"),
+               ("SECTION", "By Triangle Set (Section)",
+                "One object per render section, i.e. per contiguous triangle range the engine draws with one material "
+                "(a material can own several sections)")],
+        description="Split the imported StaticMesh / SkeletalMesh into several objects. All parts share the armature "
+                    "and keep skin weights, UVs, normals and materials. Not used for level (.umap) imports")
+    physics_bodies: BoolProperty(
+        name="Physics: Collision Bodies", default=True,
+        description="PhysicsAsset: create the collision shapes (wire boxes, spheres, capsules) as children of their bones")
+    physics_constraints: BoolProperty(
+        name="Physics: Constraints", default=True,
+        description="PhysicsAsset: create an empty at every joint (the constraint frame on the child bone)")
+    physics_skeleton: EnumProperty(
+        name="Physics: Skeleton", default="AUTO",
+        items=[("AUTO", "Use Scene Armature", "Attach to the armature in the scene (active, selected or any) whose bone "
+                                              "names match; build one from the constraints if none matches"),
+               ("BUILD", "Rebuild From Constraints", "Always create a new skeleton from the constraint offsets")],
+        description="PhysicsAsset files do not contain the skeleton. Import the character mesh first so its armature can be used")
     flip_normal_green: BoolProperty(
         name="Flip Normal Green (DirectX)", default=True,
         description="Unreal normal maps are DirectX-style; Blender expects OpenGL. Turn off if lighting "
@@ -3949,7 +4462,7 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
             return {'CANCELLED'}
         if "Level" in classes and "World" in classes:
             n = build_level(ctx, pkg, self, self.report,
-                            lambda c, p, e, k: import_mesh_export(c, p, e, k, self, self.report))
+                            lambda c, p, e, k: import_mesh_export(c, p, e, k, self, self.report, allow_split=False))
             if n == 0:
                 return {'CANCELLED'}
             self._report_ctx(ctx)
@@ -3958,6 +4471,19 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
 
         if "Texture2D" in classes and not classes & {"StaticMesh", "SkeletalMesh"}:
             return self._convert_texture(context, pkg, filepath)
+
+        if "PhysicsAsset" in classes:
+            pa = parse_physics_asset(pkg)
+            if pa is None or not (pa["bodies"] or pa["constraints"]):
+                self.report({'WARNING'}, "Physics asset without bodies or constraints")
+                return {'CANCELLED'}
+            n = build_physics(os.path.basename(filepath), pa, self, self.report)
+            if n == 0:
+                self.report({'WARNING'}, "No physics objects created (bones not found?)")
+                return {'CANCELLED'}
+            self.report({'INFO'}, "Imported physics asset %s: %d bodies, %d constraints" % (
+                pa["name"], len(pa["bodies"]), len(pa["constraints"])))
+            return {'FINISHED'}
 
         count = 0
         for exp in pkg.exports:

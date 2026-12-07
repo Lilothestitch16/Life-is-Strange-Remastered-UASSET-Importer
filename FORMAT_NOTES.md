@@ -594,3 +594,57 @@ Iris textures aside, base-colour maps: T_Chloe01_Hair_BC, T_ChloeUnderwear01_Hai
 `MM_Hair` and `MI_Max01_Hair` were re-supplied byte-identical.
 
 *Applied in the add-on:* the exact `Desat` step runs before the (separate, calibrated) hair saturation/value node, and the second specular (clearcoat) is `clamp(s_specular x Second Specular Weight) x 0.04` when `Enable Strand Map for Second Specular` is on, or `clamp(weight) x 0.04` when it is off (Victoria).
+
+## Max's hair, colour (why the old calibration was wrong; applied)
+`T_Max01_Hair_BC` is almost flat: a dark, saturated orange-brown (median 82, 51, 25, saturation 0.71) with fine vertical streaks. In game Max's hair is a light, muted ash-brown
+(roughly 130, 105, 80 in the lit parts), so the shader must lighten and desaturate it. The base-pass shader (`MM_Hair`, Max permutation) shows how:
+- `BaseColor = clamp(lerp(map, luma, Desat))` and nothing else touches the map (no tint, no gradient, no vertex colour; the only interpolants are the tangent frame and UV).
+- G-buffer **Metallic = Scatter = clamp(Scatter Weight x strand)** (Max 1.26 x the strand map, so about 0.55 on average with streaks). The deferred ambient terms are
+  `BaseColor x (1 - Scatter)` for diffuse and `lerp(0.08 x Specular, BaseColor, Scatter)` for specular, so a high Scatter moves energy from diffuse into a colour-tinted lobe.
+- The direct-light term (the hair BxDF written into the same pass for the sun) is
+  `L x 2 pi x 0.5 x E(BaseColor) x T x [ R + sqrt(BaseColor) x Scatter x c / pi + TRT ]`: **R** is white (Specular Weight x strand x Gaussian x Fresnel), **TT** takes
+  `sqrt(BaseColor)` weighted by Scatter, **TRT** takes `BaseColor ^ (0.8 / cos theta)` weighted by Second Specular Weight x strand, `E` is a multi-scatter energy factor
+  (`1.332 - 0.332 + 2.04 b - 4.795 b + 2.755 b` clamped to >= 1) and `T` a transmittance LUT lookup (`t10`, row 0.625).
+  The square root of a linear colour such as (0.085, 0.033, 0.010) is (0.29, 0.18, 0.10), i.e. sRGB (148, 118, 88): lighter and much less saturated than the map, which is the in-game look.
+The add-on now feeds Principled with `lerp(BaseColor, sqrt(BaseColor), Scatter)` (per pixel, Scatter including the strand map; a disabled Scatter strand map gives the constant `clamp(Scatter Weight)`),
+instead of the earlier saturation x0.92 / value x0.88 grading. `Hair Calibration` (saturation / value, now 1.0 / 1.0) and `Scatter Mix (TT lobe)` (1.0) stay editable on the material.
+Checked on Max's mesh with a neutral light: hair / skin brightness 0.50 (earlier build 0.35, game about 0.55 - 0.6) and an ash-brown hue matching the screenshot (hair R:G:B 1 : 0.80 : 0.63 against 1 : 0.77 : 0.59 in game).
+Not reproduced: the transmittance LUT. The dark roots are handled in the next section.
+
+## Hair dark roots (applied, revised)
+Nothing in the material or the hair shader produces them: the supplied instances have no AO map in use (`AO Weight` is absent on Max / Chloe and 0 on Kate / Victoria; their `AO Map` is the unused
+`T_David01_Hair_StrandMap`, and `Enable Pixel Depth Offset` is off), the base-colour map is flat, and the pixel shader's only inputs are UV and the tangent frame (no vertex colour). The dark crown, parting and inner layers in game
+are therefore the engine's ambient occlusion / self-shadowing of the hair cards. A first version used the cards' V coordinate as a root-to-tip ramp; it correlates only weakly with the real distance from the scalp (0.19), so it
+was replaced by a **geometric occlusion baked at import**: for every hair vertex 20 rays (Fibonacci sphere, 4.5 cm long) are cast against the whole character mesh (scalp, hat, other cards); the hit fraction, normalised to the 5th - 95th percentile,
+is stored in the point attribute `ue_hair_occ`. The hair material (flag `ue_hair`) multiplies base colour and specular by `1 - Root Darkening x smoothstep(ue_hair_occ)` (`Root Darkening` 0.85, editable on the material).
+Without the attribute (material-only import) the term is 0, i.e. no darkening.
+Calibration against the user's Blender / in-game screenshots of Max (material preview): the hair was far too light and blond because the sqrt blend was applied at full strength on a bright specular. The colour is now `sqrt(BaseColor)` mix
+x `Hair Value` 0.8, and the hair specular level is scaled by 0.5 (the game's R lobe is a narrow white lobe, Blender's broad highlight overshoots). Test render hair R:G:B 1 : 0.81 : 0.65 (game about 1 : 0.77 : 0.59).
+
+## Chloe's pupil in game versus Blender
+Measured on the user's screenshots, the game pupil reads about 0.4 of the iris radius against about 0.18 in Blender with `Pupil Scale` 0.68 (the formula `1 - baked / Pupil Scale` is exact for the material as authored). The game screenshot is of a dark room;
+the Siren engine very likely drives `Pupil Scale` at run time (a scalar parameter of the instance) so pupils dilate in the dark, which a static cooked `MI_Chloe01_Eye` cannot show. To match a dark scene, raise `Pupil Scale` on the material
+(about 0.85 gives the in-game size with a 0.5 baked pupil). Also in game the pupil is only slightly darker than the iris (the cornea reflection lifts it), unlike Blender where it is almost black.
+
+
+## PhysicsAsset (`CH_*_Physics.uasset`) (applied)
+Tagged properties only, so `read_tagged` is enough (no native blob to walk). Exports: one `PhysicsAsset` (arrays `SkeletalBodySetups`, `ConstraintSetup`, `BoundsBodies` of export indices, `ThumbnailInfo`), one `SkeletalBodySetup` per body and one `PhysicsConstraintTemplate` per joint. Defaults are not serialized, so absent keys mean the engine default.
+- **Body**: `BoneName`, `AggGeom` with `BoxElems` (`Center`, `Rotation` as a FRotator in pitch/yaw/roll order, `X/Y/Z` = full side lengths in cm, `RestOffset`, `bContributeToMass`); the other element arrays (`SphereElems`: `Radius`; `SphylElems`: `Radius`, `Length` = cylinder part; `ConvexElems`) use the same Center/Rotation. The elements are in the bone's local space (UE, cm): world = bone matrix * T(Center) * R(Rotation). Only boxes occur in the five character assets. Trailing bytes after the tags are the cooked collision blob, not needed here.
+- **Constraint** `DefaultInstance`: `ConstraintBone1` (child), `ConstraintBone2` (parent), `JointName`, `Pos1`, `Pos2`, `PriAxis1/2`, `SecAxis1/2`. Frame = X `PriAxis`, Z `SecAxis`, Y = Sec x Pri (engine defaults X=(1,0,0), Z=(0,0,1), Pos 0). `Pos2` is the child joint's position in the parent's space.
+- **No skeleton reference** in the file. Checked against CH_S_Max01's skeleton: rebuilding bone world positions as W(child) = W(parent) * T(Pos2) matches every constrained bone to 0.01 cm, with the root bone `Reference` carrying the skeleton's own 90 degree rotation (quat -0.707,0,0,0.707) that makes Maya's Y-up into Z-up. The frame *orientations* do not equal the bone orientations (arm and roll bones have frame2 turned 90 degrees about X while the bones' relative rotation is identity): they encode twist axes, so only positions are used when a skeleton has to be rebuilt.
+- Placement was verified by rendering the boxes over the Max mesh: head, chest, pelvis, limbs and feet (including the rotated forearm and foot boxes) enclose the matching body parts.
+- Blender: shapes are bone-parented. Blender measures bone children from the bone tail, so the add-on reads the parent matrix back and stores its inverse (`matrix_parent_inverse`); the object then sits at the exact world matrix and follows the bone.
+
+## Split import
+The mesh sections (`sections`: material index, first index, triangle count) already drive `tri_mat`. *By Material* groups triangles by the material actually used (slots that resolve to the same material merge), *By Section* by section. Each part is built from the selected triangles with vertices compacted, and UVs, normals, weights and the hair occlusion attribute sliced by the same vertex map. The occlusion is computed once on the whole mesh so the split hair keeps the same roots. Triangle counts of the parts add up to the whole mesh (checked on CH_S_Max01: 11 parts, 67,556 triangles).
+
+
+## Nine more eye instances: Max, Chloe, Joyce, David, William, Warren, Nathan, Victoria, Kate (checked, add-on already matches)
+All nine are `MM_Eye` instances with the same static permutation (`Use Secondary Environment` on, `Enable Eye Redness` off) and **all 46 embedded DXBC shaders hash-identical to MM_Eye's**, so there is no new shader to decompile: the pixel shader in `decompiled_shaders/MM_Eye/` is the one they run. Max, Chloe, Joyce, David, Nathan, Victoria and Kate have exactly the same parameters, vectors and textures as the instances analysed earlier. William and Warren are new instances; they need no code, the parameters feed the existing exact eye maths:
+
+| | Iris Radius | Pupil Scale | Iris Bright. | Iris Env W | Sclera Bright. | Sclera Env W | Sclera colour | Iris texture |
+|---|---|---|---|---|---|---|---|---|
+| William | 0.16 | 0.8 | 1.0 | 0.3 | 0.6 | 0.3 | (0.615,0.531,0.531) | T_Max01_Eye |
+| Warren | 0.165 | 0.8 | 0.3 | 0.1 | 0.5 | 0.1 | (0.615,0.531,0.531) | T_David01_Eye |
+
+Both share Joyce's Limbus (2.087 / 3.757), Veins 0.6, Iris Caustics 21.78 (clamped to 1 as the G-buffer metallic), Sclera Shadow Hardness 0.3451 (William) / 0.5 (Warren) and Radius 0.38 / 0.39. Warren's very low Iris Brightness (0.3, like David's) makes his irises dark. Full parameter tables for all nine: `decompiled_shaders/MM_Eye/instances_*.txt`.

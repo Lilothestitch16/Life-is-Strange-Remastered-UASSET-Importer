@@ -5,6 +5,8 @@ Imports cooked **Unreal Engine 4.23** assets from *Life is Strange: Remastered* 
 - Static and skeletal meshes (with normals and UVs)
 - Skeletons, bone hierarchy and skin weights
 - Materials and textures (shader approximations rebuilt from the material-instance parameters)
+- **Physics assets** (`PhysicsAsset`): collision bodies and constraints, attached to the bones
+- Optional **split by material / triangle set** (one object per material or per render section)
 - Levels (`.umap`): placed meshes, foliage/instanced meshes, lights, sky, fog, volumes, reflection captures
 - **Standalone textures** (`Texture2D` `.uasset` → Blender images, optional PNG/TGA/DDS) and **standalone materials / material instances**
 
@@ -41,6 +43,15 @@ Assets are looked up by game path first; if not found there, by file name anywhe
 
 You get a mesh, an armature, vertex groups with skin weights, and materials. Characters share a skeleton asset (e.g. `CH_M_Joyce01B_Skeleton`); with **Use Full Skeleton Asset** on, the armature contains every bone of that skeleton, including unused facial bones, so animations/poses line up. Bone matching is case-insensitive (UE names are).
 
+**Split the mesh:** set **Split Mesh** to *By Material* (one object per material; slots that share a material are merged) or *By Triangle Set (Section)* (one object per render section, i.e. per contiguous triangle range the engine draws with one material; names are `<mesh>_Sec00_<material>`). Every part keeps UVs, normals, skin weights (vertex groups, Armature modifier), only its own materials and, for hair, the baked root occlusion. Parts hang under the armature, or under an empty named like the mesh when there is none (static meshes, or *Import Skeleton* off). Meshes with only one material/section are not split, and level (`.umap`) imports are never split.
+
+### Physics assets
+Select a `*_Physics.uasset` (e.g. `CH_Max_Physics`, `CH_Gen_L_Physics`) in the same importer. Import the character mesh first: the physics file does not contain a skeleton, so the add-on attaches to the armature in the scene (active, selected or any) whose bone names match (at least 60%).
+- **Collision bodies** become wire-frame objects (box / sphere / capsule / convex hull) parented to their bone, with the engine's transform. They carry custom properties `ue_physics`, `ue_bone`, `ue_shape` and are hidden from renders.
+- **Constraints** become empties (arrows) at each joint, parented to the child bone, with `ue_bone1` (child) and `ue_bone2` (parent).
+- Everything goes into a collection named after the asset. **Physics: Skeleton = Rebuild From Constraints** (or no matching armature) builds an armature from the constraints, which carry every joint position; bone orientations are not stored there, so that rig has no rotations except the engine's root.
+- If the armature was imported at another scale than the **Scale** option, the shapes follow the armature's scale. Limits and motors are not stored in these assets (engine defaults), so no joint limits are created.
+
 ### Textures on their own
 **File → Import → Unreal Texture (.uasset, UE 4.23)** loads one or more `Texture2D` files as Blender images (multi-select works).
 
@@ -57,6 +68,10 @@ You get a mesh, an armature, vertex groups with skin weights, and materials. Cha
 | Option | Default | Meaning |
 |---|---|---|
 | Content Folder / Texture Folder | – | As for meshes (empty = add-on preferences, then auto-detect) |
+| Split Mesh | One Object | One Object / By Material / By Triangle Set (Section) |
+| Physics: Collision Bodies | on | Create the physics asset's collision shapes |
+| Physics: Constraints | on | Create an empty per joint |
+| Physics: Skeleton | Use Scene Armature | Attach to a matching armature, or always rebuild one from the constraints |
 | Flip Normal Green (DirectX) | on | As above |
 | Assign To Selected | Don't assign | Replace the active slot, or add a new slot, on every selected mesh |
 | Fake User | on | Keep the material even if nothing uses it |
@@ -110,8 +125,9 @@ Blender can't open a folder browser from inside the import dialog (it shows *"Ca
 
 UE's cooked materials have their node graphs stripped; only the instance parameters survive. The add-on therefore rebuilds the known Siren base materials (`MM_CharacterBody`, `MM_Skin`, `MM_SkinWithWrinkles_Hero`, hair, eye, teeth, eyelash, eye shadow…) as Principled-BSDF approximations driven by those parameters.
 
-- **Eyes:** iris radius/scale, pupil, brightness etc. are exposed as custom properties on the material (e.g. **Pupil Scale**) with drivers wired to the shader, so you can tweak them without opening the node tree. The eye maths is the game's own, decoded from the shader and its constant buffer: the iris texture is remapped radially from its own pupil edge outward by the raw **Pupil Scale** (visible pupil / iris = 1 - baked / Pupil Scale), with the exact iris/sclera mask, limbus darkening, vein and eye-socket shadow formulas (see `FORMAT_NOTES.md`, "MM_Eye exactly"). The view-dependent iris parallax (Iris Depth) is not reproduced. The `Enable Eye Redness` variant (red eye-socket shadow) is supported. Catchlights are reflections of the game's real six-spot cube map (`TX_FX_EyeHighlights_SixPoint_ENV`, found under the Content folder); without that file two fitted spots are used. The cube is fixed in world space, so the catchlights move when the character turns; adjust **Env. Orientation X/Y/Z (deg)** on the material, or set **Env: Real Cube (0/1)** to 0 for the old camera-fixed look. The iris caustic lift is approximated.
-- **Hair:** `MM_Hair` is rebuilt from its parameters with the engine's default strand map (embedded, so no extra file is needed). The strand factor is the shader's `1 - (1 - texture)^Power` per channel (tiling and power from the instance), gated by each `Enable Strand Map for ...` switch (a disabled map counts as 1, as in the game, so Chloe01, Child, Wheelchair and Victoria differ from Max). It drives roughness (`lerp(Min, Max, s)`), specular, the sheen and the second-specular clearcoat, plus the along-strand anisotropy. `Desat` is applied exactly (blend toward grey), followed by an editable *Hair Calibration* node (saturation/value) that matches the game's muted look.
+- **Eyes:** iris radius/scale, pupil, brightness etc. are exposed as custom properties on the material (e.g. **Pupil Scale**) with drivers wired to the shader, so you can tweak them without opening the node tree. The eye maths is the game's own, decoded from the shader and its constant buffer: the iris texture is remapped radially from its own pupil edge outward by the raw **Pupil Scale** (visible pupil / iris = 1 - baked / Pupil Scale), with the exact iris/sclera mask, limbus darkening, vein and eye-socket shadow formulas (see `FORMAT_NOTES.md`, "MM_Eye exactly"). The view-dependent iris parallax (Iris Depth) is not reproduced. The `Enable Eye Redness` variant (red eye-socket shadow) is supported. Catchlights are reflections of the game's real six-spot cube map (`TX_FX_EyeHighlights_SixPoint_ENV`, found under the Content folder); without that file two fitted spots are used. The cube is fixed in world space, so the catchlights move when the character turns; adjust **Env. Orientation X/Y/Z (deg)** on the material, or set **Env: Real Cube (0/1)** to 0 for the old camera-fixed look. The iris caustic lift is approximated. The game appears to widen pupils in dark scenes at run time (instances only store the default), so raise **Pupil Scale** on the material to match a dark in-game shot.
+- **Built-in eye presets:** the nine decoded instances (Max, Chloe, Joyce, David, William, Warren, Nathan, Victoria, Kate; all `MM_Eye`, same shader) are embedded, so a mesh whose `MI_<name>_Eye.uasset` is missing from the Content folder still gets the right parameters (the report lists it as a built-in preset). The iris/sclera textures still have to be found by name.
+- **Hair:** `MM_Hair` is rebuilt from its parameters with the engine's default strand map (embedded, so no extra file is needed). The strand factor is the shader's `1 - (1 - texture)^Power` per channel (tiling and power from the instance), gated by each `Enable Strand Map for ...` switch (a disabled map counts as 1, as in the game, so Chloe01, Child, Wheelchair and Victoria differ from Max). It drives roughness (`lerp(Min, Max, s)`), specular, the sheen and the second-specular clearcoat, plus the along-strand anisotropy. `Desat` is applied exactly (blend toward grey), then the colour is `lerp(colour, sqrt(colour), Scatter)` per pixel, which is how the game's hair lighting (its transmitted lobe uses the square root of the map) turns Max's dark orange map into the light ash-brown seen in game. The dark roots seen in game (the engine's occlusion of the hair cards) are rebuilt from a geometric occlusion baked into the `ue_hair_occ` attribute at import; **Root Darkening** controls its strength. An editable *Hair Calibration* node (saturation/value, 1.0/1.0) and *Scatter Mix (TT lobe)* are on the material.
 - **Other families:** EP1-era NPC materials (`MT_M_*`, e.g. the Chloe wheelchair), Dark Room paint variants (`MM_PaintSplat_Head` is built as skin; paint overlay not reproduced), eye shadow slots that the mesh points at the teeth material, unpainted texture atlases (Joyce, filled and padded) and the engine's blank-mask placeholder are handled; see `FORMAT_NOTES.md`.
 - **Skin:** colour tint and texture adjustments are applied; `Base Color Saturation` is treated as a desaturation amount.
 - **Outfit variants** (`MI_MaxBra01_*`): if the variant material file isn't found, the base character's material is used and the report says so. Provide the variant `MI_*` files and their textures for the exact look.
@@ -122,7 +138,7 @@ UE's cooked materials have their node graphs stripped; only the instance paramet
 
 - **Approximate shaders** – skin subsurface, hair PDO (pixel depth offset), AO map and per-strand tangent perturbation (strand-map streaks in specular/roughness/scatter and the along-strand highlight are reproduced), eye caustics (approximated) and iris depth parallax (not reproduced), the hair `Second Specular Shift` and some environment weights are not reproduced.
 - **Paint overlays** (`AnimationProgress` on `MM_PaintSplat_*`) are ignored; instances at progress 0 look correct.
-- **Hair colour and the second-specular strength are calibrated by eye** against game screenshots for a handful of characters (see `FORMAT_NOTES.md`; the decompiled shaders are in `decompiled_shaders/`); other characters follow the same curve and may be slightly off.
+- **Hair root darkening (a baked occlusion approximation), hair brightness and the second-specular strength are calibrated by eye** against game screenshots for a handful of characters (see `FORMAT_NOTES.md`; the decompiled shaders are in `decompiled_shaders/`); other characters follow the same curve and may be slightly off.
 - **Baked lighting is not importable** – `*_BuiltData.uasset` files (lightmaps, shadow maps, probes) are declined with a message.
 - **Light units** are an estimate; adjust *Light Strength*.
 - **Level meshes need their assets** – referenced `ST_*` meshes must exist under the Content folder, otherwise you get empties / vertex clouds at the right positions.
