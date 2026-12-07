@@ -190,7 +190,7 @@ Limits: meshes must keep their vertex count and triangles (edit, don't add or de
 
 ## Morph targets
 
-**Import Morph Targets** (import dialog, on by default) turns every `MorphTarget` export of a SkeletalMesh package into a shape key (a *Basis* key plus one key per morph, value 0, range 0..1). Split imports get the keys on each part that the morph touches. Only LOD0 position deltas are used; tangent deltas are ignored. The exporter does not write morph targets back.
+**Import Morph Targets** (import dialog, on by default) turns every `MorphTarget` export of a SkeletalMesh package into a shape key (a *Basis* key plus one key per morph, value 0, range 0..1). Split imports get the keys on each part that the morph touches. Only LOD0 position deltas are used; tangent deltas are ignored. **Export Morph Targets** (export dialog, on by default) writes the shape keys back: each key whose name matches a MorphTarget of the mesh package updates that morph's position deltas (key minus Basis) and, for morphs you changed, their tangent (normal) deltas. The vertex set of a morph is fixed: vertices outside the original morph that you move are reported and skipped, and morphs you didn't change are left byte-identical.
 
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ce84505-f1da-4c01-b1c6-2c2509ed1434" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/18c32316-ed5f-45aa-9e05-3f69f6cc2a43" />

@@ -3747,6 +3747,8 @@ def add_morph_shape_keys(obj, vmap, N, morphs, scale):
             obj.shape_key_add(name="Basis", from_mix=False)
         sk = obj.shape_key_add(name=name, from_mix=False)
         sk.data.foreach_set("co", (basis + d * mir).ravel())
+        sk.value = 0.0
+        sk.slider_min, sk.slider_max = 0.0, 1.0
         made += 1
     return made
 
@@ -5401,7 +5403,88 @@ def collect_mesh_object(o, md, bone_idx, N, acc, notes):
                 acc["has_skin"] = True
 
 
-def export_assets(context, directory, do_tex, do_phys, do_mesh, only_changed, report):
+def collect_morph_deltas(objs, N, scale_default, notes):
+    """Shape keys of the Blender objects -> {morph name: (deltas (N,3) UE cm, mask (N,))} (key minus reference key)."""
+    out = {}
+    for o in objs:
+        me = o.data
+        sk = me.shape_keys
+        attr = me.attributes.get("ue_vid")
+        if sk is None or attr is None or len(sk.key_blocks) < 2:
+            continue
+        nv = len(me.vertices)
+        vid = np.empty(nv, np.int32)
+        attr.data.foreach_get("value", vid)
+        ok = (vid >= 0) & (vid < N)
+        scale = float(o.get("ue_scale", 0.0)) or scale_default
+        T = np.array([list(r) for r in (o.matrix_basis if o.parent is None else o.matrix_basis.__class__.Identity(4))], float)
+        base = np.empty(nv * 3, np.float32)
+        sk.reference_key.data.foreach_get("co", base)
+        base = base.reshape(-1, 3).astype(np.float64)
+        for kb in sk.key_blocks:
+            if kb == sk.reference_key:
+                continue
+            co = np.empty(nv * 3, np.float32)
+            kb.data.foreach_get("co", co)
+            d = (co.reshape(-1, 3).astype(np.float64) - base) @ T[:3, :3].T * np.array([1.0, -1.0, 1.0]) / scale
+            dense, mask = out.setdefault(kb.name, (np.zeros((N, 3)), np.zeros(N, bool)))
+            dense[vid[ok]] = d[ok]
+            mask[vid[ok]] = True
+    return out
+
+
+def _ue_vertex_normals(pos, faces):
+    """Area-weighted vertex normals of UE positions (N,3) with triangles (T,3), sign as stored in the morph tangent deltas."""
+    a, b, c = pos[faces[:, 0]], pos[faces[:, 1]], pos[faces[:, 2]]
+    fn = np.cross(b - a, c - a)
+    n = np.zeros_like(pos, dtype=np.float64)
+    for k in range(3):
+        np.add.at(n, faces[:, k], fn)
+    return -n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+
+
+def patch_morph_blob(pkg, exp, dense, mask, notes, md=None, cur_pos=None):
+    """Rewrite the PositionDelta of the deltas stored in a MorphTarget export (same vertex set, same size)."""
+    blob = bytearray(pkg.export_blob(exp))
+    r = Reader(blob)
+    read_tagged(pkg, r, len(blob))
+    p = r.p + 4 + 2
+    n = struct.unpack_from('<i', blob, p + 4)[0]
+    dt = np.dtype([('p', '<f4', 3), ('t', '<f4', 3), ('i', '<u4')])
+    d = np.frombuffer(blob, dt, n, p + 8).copy()
+    idx = d['i'].astype(np.int64)
+    ok = (idx < len(mask)) & mask[np.minimum(idx, len(mask) - 1)]
+    new = dense[np.minimum(idx, len(mask) - 1)]
+    diff = ok & (np.abs(new - d['p']).max(axis=1) > 2e-3)
+    # vertices that were not part of the original morph but moved now cannot be added without resizing the export
+    moved = mask & (np.abs(dense).max(axis=1) > 2e-3)
+    moved[idx[idx < len(mask)]] = False
+    if moved.any():
+        notes.append("%s: %d vertices outside the original morph moved; not exported (the vertex set is fixed)"
+                     % (exp["name"], int(moved.sum())))
+    if not diff.any():
+        return None
+    if md is not None and cur_pos is not None:
+        # TangentZDelta = change of the vertex normal caused by the morph: old value + (new normal delta - old normal delta),
+        # both computed from the geometry (matches the stored deltas with a correlation of ~0.98 on the game's morphs)
+        N, faces = len(cur_pos), md["faces"]
+        okk = idx < N
+        base0 = md["pos"].astype(np.float64)
+        key0 = base0.copy()
+        key0[idx[okk]] += d['p'][okk]
+        key1 = cur_pos + np.where(mask[:, None], dense, 0.0)
+        dn0 = _ue_vertex_normals(key0, faces) - _ue_vertex_normals(base0, faces)
+        dn1 = _ue_vertex_normals(key1, faces) - _ue_vertex_normals(cur_pos, faces)
+        t = d['t'].astype(np.float64)
+        upd = okk & (np.abs((dn1 - dn0)[np.minimum(idx, N - 1)]).max(axis=1) > 1e-3)
+        t[upd] += (dn1 - dn0)[idx[upd]]
+        d['t'] = t.astype(np.float32)
+    d['p'][diff] = new[diff]
+    blob[p + 8:p + 8 + n * 28] = d.tobytes()
+    return bytes(blob)
+
+
+def export_assets(context, directory, do_tex, do_phys, do_mesh, only_changed, report, do_morph=True):
     """Write patched copies of every imported asset that was changed in the scene. Returns the list of written files."""
     notes, written = [], []
     os.makedirs(directory, exist_ok=True)
@@ -5487,11 +5570,25 @@ def export_assets(context, directory, do_tex, do_phys, do_mesh, only_changed, re
                 new = {"pos": acc["pos"], "normals": acc["normals"], "uvs": acc["uvs"], "mask": acc["mask"],
                        "bones": acc["bones"] if acc["has_skin"] else None, "weights": acc["weights"]}
                 nb, counts = patch_mesh_blob(blob, md, new, notes, ename)
-                if nb is None and only_changed:
+                blobs = {pkg.exports.index(exp): nb} if nb is not None else {}
+                if do_morph:
+                    deltas = collect_morph_deltas(objs, N, 0.01, notes)
+                    me_idx = pkg.exports.index(exp) + 1
+                    for e2 in pkg.exports:
+                        if pkg.class_name(e2) != "MorphTarget" or e2["name"] not in deltas:
+                            continue
+                        props2 = read_tagged(pkg, Reader(pkg.export_blob(e2)), e2["size"])
+                        if props2.get("BaseSkelMesh") not in (None, me_idx):
+                            continue
+                        mb = patch_morph_blob(pkg, e2, *deltas[e2["name"]], notes, md, acc["pos"])
+                        if mb is not None:
+                            blobs[pkg.exports.index(e2)] = mb
+                            counts["morphs"] = counts.get("morphs", 0) + 1
+                if not blobs and only_changed:
                     continue
-                report({'INFO'}, "%s: changed vertices - positions %d, normals %d, UVs %d, skin weights %d"
-                       % (ename, counts["pos"], counts["normals"], counts["uvs"], counts["skin"]))
-                finish(pkg, {pkg.exports.index(exp): nb} if nb is not None else {}, None, "mesh " + ename)
+                report({'INFO'}, "%s: changed - vertices: positions %d, normals %d, UVs %d, skin weights %d; morph targets %d"
+                       % (ename, counts["pos"], counts["normals"], counts["uvs"], counts["skin"], counts.get("morphs", 0)))
+                finish(pkg, blobs, None, "mesh " + ename)
             except Exception as e:
                 import traceback
                 traceback.print_exc()
@@ -5516,6 +5613,9 @@ class EXPORT_OT_uasset(bpy.types.Operator):
     export_meshes: BoolProperty(name="Meshes", default=True,
                                 description="Write positions, normals, UVs and skin weights back into Static / Skeletal Meshes "
                                             "(vertex count and triangles must be unchanged)")
+    export_morphs: BoolProperty(name="Morph Targets", default=True,
+                                description="Write shape key deltas back into the MorphTarget exports of the SkeletalMesh package "
+                                            "(shape key names must match; the set of affected vertices is fixed)")
     only_changed: BoolProperty(name="Only Changed Assets", default=True,
                                description="Skip assets whose data is identical to the original")
 
@@ -5530,7 +5630,7 @@ class EXPORT_OT_uasset(bpy.types.Operator):
             self.report({'ERROR'}, "Choose an output folder")
             return {'CANCELLED'}
         w = export_assets(context, d, self.export_textures, self.export_physics, self.export_meshes,
-                          self.only_changed, self.report)
+                          self.only_changed, self.report, self.export_morphs)
         self.report({'INFO'}, "%d asset file(s) written to %s" % (len(w), d) if w else "Nothing to export (no changes)")
         return {'FINISHED'}
 

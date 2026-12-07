@@ -712,3 +712,7 @@ The JSON exports (MM_Eye plus ten instances) carry parameter names, defaults and
 ## MorphTarget export (SkeletalMesh packages)
 
 After the tagged properties (`BaseSkelMesh` = 1-based export index of the mesh): int32 object-guid flag (0), FStripDataFlags (2 bytes), int32 LOD count, then per LOD model: int32 delta count, `count x 28` bytes (FVector PositionDelta in cm, FVector TangentZDelta, uint32 SourceIdx = vertex index in the LOD0 render vertex buffer, i.e. the importer's vertex id), int32 NumVertices, int32 SectionIndices count + values, int32 bGeneratedByEngine. Verified on CH_M_Chloe01 (48 morphs, e.g. Cheek_Puffer_L: 600 deltas, max 0.625 cm).
+
+Morph export rewrites only the PositionDelta of the existing 28-byte delta records (same count, same export size), so no other export's absolute offsets move.
+
+Morph TangentZDelta = change of the vertex normal caused by the morph (area-weighted vertex normals of morphed minus base mesh, sign as stored; correlation 0.98 with the stored values on CH_M_Chloe01). The exporter adds (new normal delta - normal delta of the template geometry) to the stored value, only for morphs whose positions changed.
