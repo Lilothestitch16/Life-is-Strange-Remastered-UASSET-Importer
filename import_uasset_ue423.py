@@ -1730,25 +1730,10 @@ def build_eye_material(ctx, mat, params):
     y = 900
     iris_r = _nvalue(nt, "Iris Radius", S("Iris Radius", 0.15), (-1500, y))
     iris_s = _nvalue(nt, "Iris Scale", S("Iris Scale", 1.0), (-1500, y - 90))
-    # In game the pupil follows the instance's Pupil Scale differently from "baked pupil x Pupil Scale".
-    # Fitted to pupil/iris ratios measured on in-game screenshots (the iris textures bake a pupil of ~0.35-0.5):
-    # MI value -> effective multiplier: 0.68-0.72 (Chloe, Max) -> ~0.59, 0.80 (Joyce) -> ~0.95,
-    # 0.90 (Kate, Courtney) -> ~1.2, 1.00 (Victoria) -> ~1.3; linear in between, slope 1 outside.
-    pupil_ue = S("Pupil Scale", 1.0)
-    _pts = ((0.7, 0.59), (0.8, 0.95), (0.9, 1.2), (1.0, 1.3))
-    if pupil_ue <= _pts[0][0]:
-        pupil_eff = _pts[0][1] + (pupil_ue - _pts[0][0])
-    elif pupil_ue >= _pts[-1][0]:
-        pupil_eff = _pts[-1][1] + (pupil_ue - _pts[-1][0])
-    else:
-        pupil_eff = next(y0 + (y1 - y0) * (pupil_ue - x0) / (x1 - x0)
-                         for (x0, y0), (x1, y1) in zip(_pts, _pts[1:]) if x0 <= pupil_ue <= x1)
-    pupil_eff = min(max(pupil_eff, 0.3), 1.8)
-    pupil = _nvalue(nt, "Pupil Scale", pupil_eff, (-1500, y - 180))
-    mat["Pupil Scale (MI value)"] = pupil_ue            # the unmodified parameter, for reference
+    pupil = _nvalue(nt, "Pupil Scale", S("Pupil Scale", 1.0), (-1500, y - 180))
     iris_b = _nvalue(nt, "Iris Brightness", S("Iris Brightness", 1.0), (-1500, y - 270))
     lim_f = _nvalue(nt, "Limbus Falloff", S("Limbus Falloff", 8.0), (-1500, y - 360))
-    lim_s = _nvalue(nt, "Limbus Scale", S("Limbus Scale", 2.0), (-1500, y - 450))
+    lim_s = _nvalue(nt, "Limbus Scale", S("Limbus Scale", 2.15), (-1500, y - 450))
     iris_ro = _nvalue(nt, "Iris Roughness", S("Iris Roughness", 0.1), (-1500, y - 540))
     iris_sp = _nvalue(nt, "Iris Specularity", S("Iris Specularity", 0.3), (-1500, y - 630))
     for _s in (iris_r, iris_s, pupil, iris_b):
@@ -1762,45 +1747,68 @@ def build_eye_material(ctx, mat, params):
     scl_c = _nrgb(nt, "Sclera Color", V("Sclera Color", (1, 1, 1, 1))[:3], (-1500, -650))
     sh_c = _nrgb(nt, "Sclera Shadow Color", V("Sclera Shadow Color", (0.2, 0.08, 0.03, 1))[:3], (-1500, -740))
 
-    # --- eye-local coordinates: c = UV - centre, dist = |c| -----------------------------
+    # Static switch "Enable Eye Redness" compiles a second shader permutation (e.g. MI_Kate01_Eye_E2_4C_CampusB_LD2): the
+    # eye-socket shadow colour / radius / hardness are lerped towards the Eye Redness values by Eye Redness Weight (w):
+    # colour = lerp(Shadow Color, Redness Color, w), radius = lerp(Shadow Radius, Redness Radius, w), hardness likewise.
+    if params.get("static", {}).get("Enable Eye Redness"):
+        rw = _nvalue(nt, "Eye Redness Weight", S("Eye Redness Weight", 0.0), (-1500, -830))
+        rr_ = _nvalue(nt, "Eye Redness Radius", S(("Eye Redness Radius ", "Eye Redness Radius"), 0.314), (-1500, -920))
+        rh_ = _nvalue(nt, "Eye Redness Hardness", S("Eye Redness Hardness", 0.06), (-1500, -1010))
+        rc_ = _nrgb(nt, "Eye Redness Color", V("Eye Redness Color", (0.47, 0.02, 0.0, 1))[:3], (-1500, -1100))
+        sh_r = _nmix(nt, rw, sh_r, rr_, (-1300, -460))
+        sh_h = _nmix(nt, rw, sh_h, rh_, (-1300, -550))
+        sh_c = _nmix(nt, rw, sh_c, rc_, (-1300, -740))
+        _expose(mat, rw)
+
+    # --- eye-local coordinates ---------------------------------------------------------------
+    # Exact MM_Eye pixel shader (constant-buffer slots decoded from the uniform-expression set, see FORMAT_NOTES.md):
+    # every eye map is addressed through ScaleUVsByCenter(UV, Iris Scale): cs = (UV - 0.5) / Iris Scale, d = |cs|.
     tc = nt.nodes.new("ShaderNodeTexCoord")
     tc.location = (-1300, 300)
-    c = _nvec(nt, 'SUBTRACT', tc.outputs["UV"], (0.5, 0.5, 0.0), (-1100, 300))
-    dist = _nvec(nt, 'LENGTH', c, None, (-900, 300))
+    c0 = _nvec(nt, 'SUBTRACT', tc.outputs["UV"], (0.5, 0.5, 0.0), (-1100, 300))
+    c = _nvec(nt, 'SCALE', c0, _nmath(nt, 'DIVIDE', 1.0, _nmath(nt, 'MAXIMUM', iris_s, 1e-4, loc=(-1100, 380)),
+                                      loc=(-900, 380)), (-700, 300))
+    dist = _nvec(nt, 'LENGTH', c, None, (-500, 300))
+    suv = _nvec(nt, 'ADD', c, (0.5, 0.5, 0.0), (-500, 200))      # the Iris-Scale-d UV the sclera map is read with
 
-    # --- iris: texture coordinates scaled about the centre, pupil warped -----------------
-    two_rs = _nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', iris_r, iris_s, loc=(-1100, 700)), 2.0, loc=(-900, 700))
-    r_tex = _nmath(nt, 'DIVIDE', dist, two_rs, loc=(-700, 700))
-    edge = _nrange(nt, r_tex, 0.2, 0.5, 0.0, 1.0, smooth=True, loc=(-500, 700))
-    inv_s = _nmath(nt, 'DIVIDE', 1.0, pupil, loc=(-700, 620))                 # pupil radius = texture pupil x Pupil Scale
-    warp = _nmath(nt, 'ADD', _nmath(nt, 'MULTIPLY', inv_s, _nmath(nt, 'SUBTRACT', 1.0, edge, loc=(-300, 620)),
-                                    loc=(-100, 620)), edge, loc=(100, 620))
-    fac = _nmath(nt, 'DIVIDE', warp, two_rs, loc=(300, 620))
-    iris_uv = _nvec(nt, 'ADD', _nvec(nt, 'SCALE', c, fac, (500, 620)), (0.5, 0.5, 0.0), (700, 620))
+    # --- iris: texture coordinates remapped radially, pupil edge from Pupil Scale ---------------
+    # rho = d / Iris Radius (1 at the limbus). p = clamp((1 - rho) * Pupil Scale) (the raw instance value, constant-buffer
+    # slot "Pupil Scale"), and the iris map is read at 0.5 + unit_dir * 0.5 * (1 - p): stretched from its own pupil edge out
+    # to the limbus, with the texture's centre texel (black) filling the pupil. Visible pupil / iris = 1 - (1 - baked) / Pupil Scale.
+    rho = _nmath(nt, 'DIVIDE', dist, _nmath(nt, 'MAXIMUM', iris_r, 1e-4, loc=(-700, 720)), loc=(-500, 700))
+    pm = _nmath(nt, 'MULTIPLY', _nmath(nt, 'SUBTRACT', 1.0, rho, loc=(-300, 700)), pupil, clamp=True, loc=(-100, 700))
+    tau = _nmath(nt, 'SUBTRACT', 1.0, pm, loc=(100, 700))
+    unit = _nvec(nt, 'SCALE', c, _nmath(nt, 'DIVIDE', 0.5, _nmath(nt, 'MAXIMUM', dist, 1e-5, loc=(-300, 560)),
+                                       loc=(-100, 560)), (100, 620))
+    iris_uv = _nvec(nt, 'ADD', _nvec(nt, 'SCALE', unit, tau, (300, 620)), (0.5, 0.5, 0.0), (500, 620))
     iris_tex = _nimage(nt, ctx, tex("Iris Base Color Map"), False, iris_uv, (900, 700), extend='EXTEND')
     if iris_tex is None:
         iris_tex = _nrgb(nt, "Iris Color (texture missing)", (0.12, 0.14, 0.16), (900, 700))
-    rn = _nmath(nt, 'DIVIDE', dist, iris_r, loc=(-700, 480))
-    limb = _nmath(nt, 'MULTIPLY', _nmath(nt, 'POWER', rn, lim_f, clamp=True, loc=(-500, 480)),
-                  _nmath(nt, 'MULTIPLY', lim_s, 0.25, loc=(-500, 400)), loc=(-300, 480))
-    bright = _nmath(nt, 'MULTIPLY', iris_b, _nmath(nt, 'SUBTRACT', 1.0, limb, clamp=True, loc=(-100, 480)),
-                    loc=(100, 480))
+    # limbus darkening: 1 - min(r_tex * Limbus Scale, 1) ^ Limbus Falloff with r_tex = 0.5 * (1 - p) the radius read in the iris map
+    r_tex = _nmath(nt, 'MULTIPLY', tau, 0.5, loc=(300, 480))
+    limb = _nmath(nt, 'POWER', _nmath(nt, 'MULTIPLY', r_tex, lim_s, clamp=True, loc=(500, 480)), lim_f, loc=(700, 480))
+    bright = _nmath(nt, 'MULTIPLY', iris_b, _nmath(nt, 'SUBTRACT', 1.0, limb, clamp=True, loc=(900, 480)), loc=(1100, 480))
     iris_col = _nvec(nt, 'SCALE', iris_tex, bright, (1100, 600))
-    iris_mask = _nrange(nt, dist, _nmath(nt, 'MULTIPLY', iris_r, 0.96, loc=(-500, 240)), iris_r, 1.0, 0.0,
-                        loc=(-300, 240))
+    # iris / sclera blend: smoothstep over 0.035 UV just inside the iris radius, t = clamp((IR - d) / 0.035)
+    iris_mask = _nrange(nt, dist, iris_r, _nmath(nt, 'SUBTRACT', iris_r, 0.035, loc=(-300, 240)), 0.0, 1.0, smooth=True,
+                        loc=(-100, 240))
 
-    # --- sclera: map sampled 1:1, vein strength, tint, eye-socket shadow ------------------
-    scl_tex = _nimage(nt, ctx, tex("Sclera Base Color Map"), False, tc.outputs["UV"], (-300, -100), extend='EXTEND')
+    # --- sclera: lerp(1, map, Veins Weight) * Sclera Brightness * Sclera Color, then the eye-socket shadow -----------------
+    scl_tex = _nimage(nt, ctx, tex("Sclera Base Color Map"), False, suv, (-300, -100), extend='EXTEND')
     if scl_tex is None:
         scl_tex = _nrgb(nt, "Sclera Color (texture missing)", (0.85, 0.85, 0.85), (-300, -100))
-    scl = _nmix(nt, veins, (0.85, 0.85, 0.85), scl_tex, (0, -100))
+    scl = _nmix(nt, veins, (1.0, 1.0, 1.0), scl_tex, (0, -100))
     scl = _nvec(nt, 'SCALE', _nvec(nt, 'MULTIPLY', scl, scl_c, (200, -100)), scl_b, (400, -100))
-    shadow = _nrange(nt, dist, _nmath(nt, 'MULTIPLY', sh_r, _nmath(nt, 'SUBTRACT', 1.0, sh_h, loc=(0, -300)),
-                                      loc=(200, -300)), sh_r, 0.0, 1.0, loc=(400, -300))
-    scl = _nmix(nt, shadow, scl, _nvec(nt, 'MULTIPLY', scl, sh_c, (600, -200)), (800, -100))
+    # shadow factor s = clamp((1 - d / Shadow Radius) / (1 - Shadow Hardness)); the *whole* colour (iris included) is
+    # multiplied by lerp(Shadow Color, 1, s)
+    shd = _nmath(nt, 'DIVIDE', _nmath(nt, 'SUBTRACT', 1.0, _nmath(nt, 'DIVIDE', dist, _nmath(nt, 'MAXIMUM', sh_r, 1e-5,
+                 loc=(0, -380)), loc=(200, -300)), loc=(400, -300)),
+                 _nmath(nt, 'MAXIMUM', _nmath(nt, 'SUBTRACT', 1.0, sh_h, loc=(200, -460)), 1e-5, loc=(400, -460)),
+                 clamp=True, loc=(600, -300))
+    shadow_mul = _nmix(nt, shd, sh_c, (1.0, 1.0, 1.0), (800, -300))
 
     # --- combine ---------------------------------------------------------------------------
-    base = _nmix(nt, iris_mask, scl, iris_col, (1300, 300))
+    base = _nvec(nt, 'MULTIPLY', _nmix(nt, iris_mask, scl, iris_col, (1300, 300)), shadow_mul, (1450, 300))
     nt.links.new(base, bsdf.inputs["Base Color"])
     nt.links.new(_nmix(nt, iris_mask, scl_ro, iris_ro, (1300, 100)), bsdf.inputs["Roughness"])
     spec = _bsdf_in(bsdf, "Specular", "Specular IOR Level")
@@ -1909,9 +1917,11 @@ def build_eye_material(ctx, mat, params):
     ecol = _bsdf_in(bsdf, "Emission Color", "Emission")
     estr = _bsdf_in(bsdf, "Emission Strength")
     if ecol is not None and estr is not None:
-        # iris "caustic" lift: the game brightens the iris (Iris Caustics ~ 22); a little self-illumination of the
-        # iris colour reproduces the lighter, softer look. Catchlights are added on top, in white.
-        lift = _nmath(nt, 'MULTIPLY', iris_mask, min(S("Iris Caustics", 0.0) / 22.0, 1.5) * 0.10, loc=(1300, -1500))
+        # iris "caustic" lift: the shader writes clamp(Iris Caustics, 0, 1) to the G-buffer Metallic channel, which the Eye
+        # shading model (MSM_Eye) reads as its IrisMask: it lights the iris with the refracted iris normal and adds a caustic
+        # on the side away from the light. Blender has no such model, so a little self-illumination of the iris colour (scaled
+        # by the same clamped value) stands in for it. Catchlights are added on top, in white.
+        lift = _nmath(nt, 'MULTIPLY', iris_mask, max(0.0, min(S("Iris Caustics", 0.0), 1.0)) * 0.10, loc=(1300, -1500))
         ecol_src = _nmix(nt, _nmath(nt, 'MINIMUM', catch, 1.0, loc=(1500, -1400)), iris_col, (1.0, 1.0, 1.0),
                          (1500, -1500))
         nt.links.new(ecol_src, ecol)
@@ -2822,9 +2832,13 @@ def build_hair_material(ctx, mat, params):
     # (Chloe child 190,115,57) but appear brown in game. Empirical calibration, editable on the
     # "Hair Saturation / Hair Value" node: saturation x0.92 (linear HSV, about x0.72 as seen), value x0.88.
     desat = S("Desat", 0.0)
+    # exact shader step first: colour = clamp(lerp(colour, dot(colour, (0.3, 0.59, 0.11)), Desat), 0, 1)
+    luma = _nvec(nt, 'DOT_PRODUCT', base, (0.3, 0.59, 0.11), (-700, 300))
+    base = _nmix(nt, _nvalue(nt, "Desat", desat, (-700, 200)), base, _nvec(nt, 'SCALE', (1.0, 1.0, 1.0), luma, (-500, 300)),
+                 (-300, 300))
     hs = nt.nodes.new("ShaderNodeHueSaturation")
     hs.label, hs.name, hs.location = "Hair Saturation / Value (calibrated)", "Hair Calibration", (-100, 300)
-    _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Saturation (1 - Desat) x 0.92", (1.0 - desat) * 0.92, (-300, 200)))
+    _feed(nt, hs.inputs["Saturation"], _nvalue(nt, "Saturation (calibration)", 0.92, (-300, 200)))
     hs.inputs["Value"].default_value = 0.88
     nt.links.new(base, hs.inputs["Color"])
     base = hs.outputs["Color"]
@@ -2887,7 +2901,15 @@ def build_hair_material(ctx, mat, params):
     w2 = S("Second Specular Weight", 0.0)        # second lobe -> clearcoat (0.25 scale is my choice)
     cw, cr = _bsdf_in(bsdf, "Clearcoat", "Coat Weight"), _bsdf_in(bsdf, "Clearcoat Roughness", "Coat Roughness")
     if cw is not None and w2 > 0:
-        cw.default_value = min(w2 * 0.04, 1.0)     # was 0.25: far too glossy next to the game
+        # shader: second specular = clamp(s_specular * Second Specular Weight, 0, 1) when its strand map is enabled
+        # (it reuses the specular strand factor), else clamp(weight); x0.04 is the calibration against the game
+        st_2 = strand("s", "Tile Strand UVs (Specular)", "Strand Power (Specular)", "Enable Strand Map for Second Specular",
+                      (-1400, -1100))
+        if st_2 is not None:
+            nt.links.new(_nmath(nt, 'MULTIPLY', _nmath(nt, 'MULTIPLY', st_2, w2, clamp=True, loc=(-260, -1200)), 0.04,
+                                loc=(-60, -1200)), cw)
+        else:
+            cw.default_value = min(w2, 1.0) * 0.04
         if cr is not None:
             cr.default_value = S("Second Specular Roughness", 0.38)
     # MSM_Hair: the specular lobe runs ALONG the strand (Tangent A = (0,1,0) -> the mesh's V direction, measured:

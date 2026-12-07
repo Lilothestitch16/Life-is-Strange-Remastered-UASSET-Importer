@@ -120,8 +120,7 @@ that are also gone. The real graph therefore cannot be reconstructed from the fi
 - Both eyes use a planar UV centred on (0.5, 0.5) (eyeball radius ~0.365). The sclera map has a clear hole of
   radius ~0.15 in the middle, which matches `Iris Radius` (0.16), so the iris map (a full-frame disc) is scaled about
   the centre by `1 / (2 * Iris Radius * Iris Scale)`.
-- `Pupil Scale` warps the iris sample radially (authored pupil assumed 0.7); `Iris Brightness`, a limbus darkening ring
-  (`Limbus Falloff`, `Limbus Scale`; approximation), `Iris/Sclera Roughness`, `Specularity`.
+- `Pupil Scale` warps the iris sample radially, `Iris Brightness` and the limbus darkening ring are applied as in the shader (exact; see "MM_Eye exactly" at the end of this file), `Iris/Sclera Roughness`, `Specularity`.
 - Sclera: map sampled 1:1, `Veins Weight` blends flat colour -> texture, tinted by `Sclera Color` and `Sclera Brightness`,
   eye-socket shadow from `Sclera Shadow Color/Radius/Hardness`.
 - Wet normal map (`TX_DefaultEye_Wet_N`, BC5) tiled by `Normal UV Scale`, strength = 1 - `Flatten Normal`.
@@ -372,7 +371,7 @@ Atlas padding: the unpainted texels are now also dilated from the nearest painte
 ## Eye catchlights (Kate, Courtney)
 `MI_Kate01_Eye` / `MI_Courtney01_Eye` use MM_Eye with `Env. Map = TX_FX_EyeHighlights_SixPoint_ENV` (a cube map) weighted by `Iris Env. Weight` / `Sclera Env. Weight` (Courtney 1.0, Kate 0.1; in game Courtney's eyes show strong catchlights, Kate's small ones). The cube map is not importable, so the eye shader mirrors two of its six spots in camera space (reflection vector from the mesh normal, thresholded dot products, emission scaled by `(Env Weight + 0.35) * 6`), plus a small iris self-illumination from `Iris Caustics`. The spot directions and sizes were fitted by eye to in-game screenshots, not read from the file. `MI_Kate01_Eye_E2_4C_CampusB_LD2` differs from `MI_Kate01_Eye` only by `Enable Eye Redness = True` / `Eye Redness Weight = 1.0`.
 
-## Pupil Scale calibration (eyes)
+## Pupil Scale calibration (eyes) - SUPERSEDED by "MM_Eye exactly" at the end of this file
 Pupil/iris ratios measured on in-game screenshots versus what "baked pupil x Pupil Scale" gives: the game pupil grows much faster with the instance value than linearly. Fitted lookup (instance value -> effective multiplier on the baked pupil): 0.70 -> 0.59 (Chloe 0.68, Max 0.72), 0.80 -> 0.95 (Joyce), 0.90 -> 1.20 (Kate, Courtney), 1.00 -> 1.30 (Victoria, game ratio ~0.45); linear in between, slope 1 outside. The raw instance value is kept as the material custom property "Pupil Scale (MI value)". This is a fit to six characters, not a decoded formula; Joyce's point rests on one screenshot of a dark iris.
 
 ## Colour textures whose alpha is not opacity (Victoria hair)
@@ -498,3 +497,100 @@ MI_Generic_Eyeglass. They are decompiled in `decompiled_shaders/`.
   (peak 0.64) and could show on the sclera. Turning the head relative to the lighting moves the catchlights, as in the game.
 - The material property `Env: Real Cube (0/1)` blends back to the old camera-space fit (0); without the cube file the old fit is used.
 - The standalone Import Texture entry also converts a TextureCube into an equirectangular image.
+
+## MM_Eye exactly: the uniform-expression set and the constant-buffer slot map (applied)
+The Material export holds, in plain bytes just before the compressed shader code, a serialized `FUniformExpressionSet`. Each shader reads the material parameters
+from a constant buffer filled from that set, so it is the missing link between the DXBC and the parameter names. The tree format (little-endian, no padding):
+
+| tag (u64) | node | payload |
+|---|---|---|
+| `09` | ScalarParameter | `id` u64, `02 ff ff ff ff` (association / index), default f32 |
+| `0c` | Constant | 4 x f32, ValueType u8 (`0f`) |
+| `04` | FoldedMath | child A, child B, `op` u8 (0 add, 1 sub, 2 mul, 3 div, 4 dot), ValueType u32 |
+| `13` | Max | child A, child B |
+| `03`, `01`, ... | ComponentSwizzle / VectorParameter | vector side; only needed for the vec3 / vec4 parameters, not decoded further |
+
+The tags and ids are 0-based indices into the shader-map name table (types and parameter names interleaved in first-use order, `decompiled_shaders/MM_Eye/parameter_order.txt`; tag `09` is simply where `ScalarParameter` sits in that table, so other materials use other numbers - `uniform_expressions.py` reads the table from the file); the scalar list is a flat array of such trees and the
+constant buffer packs them four per float4 in list order, after the vector parameters. Reading the list from `NormalUVScale` onwards and checking each slot against
+how the pixel shader uses it (e.g. `cb2._m19.z` is multiplied into the normal map as `Flatten Normal`) gives this map (member names as in the decompiled GLSL):
+
+| member | x | y | z | w |
+|---|---|---|---|---|
+| `_m18` | (earlier slot) | Normal UV Scale | 0.5 / Normal UV Scale | Iris Scale |
+| `_m19` | 0.5 / Iris Scale | **Iris Radius** | Flatten Normal | Iris Env. Weight |
+| `_m20` | Sclera Env. Weight | Sclera Shadow Radius | max(Radius, 1e-5) | 1 / max(Radius, 1e-5) |
+| `_m21` | Sclera Shadow Hardness | 1 - Hardness | max(1 - Hardness, 1e-5) | 1 / max(1 - Hardness, 1e-5) |
+| `_m22` | Veins Weight | Sclera Brightness | Iris Radius x Iris Scale | that + 0.5 |
+| `_m23` | Iris Depth | 2 x Iris Radius | **1 / (2 x Iris Radius)** | **Pupil Scale** |
+| `_m24` | Iris Brightness | Limbus Scale | Limbus Falloff | Iris Specularity |
+| `_m25` | Sclera Specularity | Iris Roughness | Sclera Roughness | subsurface profile id |
+| `_m26` | Iris Caustics | AO Weight | | |
+
+Vector members: `_m3` Env. Rotation Axis, `_m8` Sclera Shadow Color, `_m11` Sclera Color.
+
+### What the pixel shader does with them
+With `cs = (UV - 0.5) / Iris Scale` and `d = |cs|` (this is the `ScaleUVsByCenter` function: `UV/s + 0.5 - 0.5/s`):
+- **Iris / sclera mask** `m = smoothstep(clamp((Iris Radius - d) / 0.035))`: a soft edge 0.035 UV wide just inside the iris radius (a second, 0.045 wide ramp
+  with the same centre feeds the subsurface-opacity output only).
+- **Pupil.** `p = clamp((1 - d / Iris Radius) * Pupil Scale)` (the raw instance value, no hidden factor) and the iris map is read at
+  `0.5 + unit(cs) * 0.5 * (1 - p)`. The texture is stretched linearly from its own pupil edge out to the limbus and the middle texel fills the pupil, so
+  **visible pupil / iris = 1 - (1 - baked) / Pupil Scale**, `baked` being the pupil radius drawn in the iris texture (relative to the iris radius). The
+  earlier `Pupil Scale x Iris Radius / 0.155` fit was a coincidence of the six calibration characters; there is no Iris Radius term in K.
+- **Limbus darkening** multiplies the iris by `1 - min(r_tex x Limbus Scale, 1) ^ Limbus Falloff`, `r_tex = 0.5 (1 - p)` being the radius read in the iris map
+  (so it is 0 at the limbus where `r_tex = 0.5` and 1 inside the pupil), then by `Iris Brightness`.
+- **Sclera colour** `lerp(1, map, Veins Weight) x Sclera Brightness x Sclera Color`; the map is read at `cs + 0.5` (so Iris Scale also scales the sclera map).
+- **Eye-socket shadow** `s = clamp((1 - d / Shadow Radius) / (1 - Shadow Hardness))` and the **whole** colour (iris too) is multiplied by
+  `lerp(Sclera Shadow Color, 1, s)`: full colour for `d <= Radius x Hardness`, down to the shadow colour at `d = Radius`.
+- **Specular / roughness / env weight** are `lerp(sclera value, iris value, m)` of Specularity, Roughness and Env. Weight; the environment term is
+  `max(weight x cube(rotated reflection) x distance fade + m5, 0)` added as emission, as already described in the cube section.
+- **Iris Caustics** is written to the G-buffer metallic channel as `clamp(value, 0, 1)`, which the Eye shading model (shading model id 9) reads as `IrisMask`
+  (iris normal lighting plus a caustic). Max 1.0 and Chloe 0.2 differ in the game; the add-on only approximates it with a small iris self-illumination.
+- **Iris Depth** feeds a parallax / refraction offset of the iris UV (`MF_EyeRefraction`, the height map `TX_DefaultEye_MidPlane_D` read at the UV and at 0.5, the
+  view vector refracted with eta 0.7487): a view-dependent shift of the iris; **not implemented** (the height map is not in the supplied files).
+- `RefractionDepthBias`, `Eye Redness *` and `Enable Eye Redness` (static switch, False in Max and Chloe) do not appear in this shader's constant buffer.
+
+### MI_Max01_Eye / MI_Chloe01_Eye
+Both carry the same 46 compiled shaders (byte-identical DXBC) and the same expression set as `MM_Eye`; only the parameter overrides differ
+(`Use Secondary Environment` True, `Enable Eye Redness` False). Max: Pupil Scale 0.72, Iris Radius 0.16, Iris Caustics 1.0, Limbus 1.8 / 4.0, Iris Depth 0.9. Chloe: 0.68, 0.168, 0.2, 1.8 / 4.18, 0.9.
+With a 0.5 baked pupil the formula gives pupil / iris 0.31 (Max) and 0.26 (Chloe), 0.375 (Joyce), 0.44 (Kate) and 0.50 (Victoria); the earlier hand-fitted
+targets (0.295, 0.295, 0.475, 0.43, 0.47) came from approximate screenshot measurements and from assumed baked sizes, so differences of a few hundredths are
+measurement error. The numbers above 1 - 0.5 / Pupil Scale are what the file says; the baked pupil of each real iris texture decides the rest.
+
+## All eye instances compared, and the Eye Redness permutation
+Parameter values of every `MI_*_Eye` supplied so far (all use `MM_Eye`, `Use Secondary Environment` True, Env. Rotation Axis (0,0,1), Sclera Shadow Color (0.23, 0.083, 0.032)):
+
+| | Max | Chloe | Joyce | Nathan | David | Kate | Victoria | Courtney |
+|---|---|---|---|---|---|---|---|---|
+| Iris texture | T_Max01_Eye | T_Chloe01_Eye | T_Chloe01_Eye | T_Chloe01_Eye | T_David01_Eye | T_Kate01_Eye | **T_Kate01_Eye** | T_Chloe01_Eye |
+| Pupil Scale | 0.72 | 0.68 | 0.8 | 0.8 | 0.75 | 0.9 | 1.0 | 0.9 |
+| Iris Radius | 0.16 | 0.168 | 0.175 | 0.16 | 0.16 | 0.185 | 0.185 | 0.185 |
+| Iris Brightness | 0.8 | 1.0 | 1.0 | 1.0 | 0.3 | 0.8 | 0.7373 | 1.0 |
+| Iris / Sclera Env. Weight | .3/.12 | .15/.15 | .3/.3 | .3/.3 | .3/.3 | .1/.1 | 1/1 | 1/1 |
+| Iris Caustics (clamped to 0-1 in the shader) | 1 | 0.2 | 21.78 -> 1 | 21.78 -> 1 | 0.2767 | 21.78 -> 1 | 21.78 -> 1 | 21.78 -> 1 |
+| Sclera Brightness | 0.9 | 0.7 | 0.73 | 0.6 | 0.65 | 0.77 | 0.7 | 0.6 |
+| Veins Weight | 0.6 | 0.6 | 1.2 | 0.6 | 0.6 | 0.6 | 0.6 | 0.6 |
+
+Victoria (both copies) shares Kate's iris texture and Joyce / Nathan / Courtney share Chloe's, so their baked pupil is the same as Kate's / Chloe's; only Pupil Scale differs.
+Several instances were re-supplied byte-identical (Kate, Joyce, Victoria x3).
+
+**`Enable Eye Redness` (static switch, True only in `MI_Kate01_Eye_E2_4C_CampusB_LD2`)** selects a different shader permutation (27 of its 46 shaders differ; decompiled pixel shader in
+`decompiled_shaders/MM_Eye_Redness/`). The only change to the pixel maths is the eye-socket shadow: with `w = Eye Redness Weight` (1.0 in that instance; the parameter does not exist
+in the plain permutation)
+colour `lerp(Sclera Shadow Color, Eye Redness Color, w)`, radius `lerp(Sclera Shadow Radius, Eye Redness Radius, w)` and hardness `lerp(Sclera Shadow Hardness, Eye Redness Hardness, w)` replace the
+plain shadow terms (Redness colour (0.469, 0.021, 0), radius 0.314, hardness 0.06). Everything else is identical. The add-on applies this when the static switch is on.
+
+## Hair instances: static permutations and the constant-buffer map (checked, add-on already matches)
+Each hair `MI_*` carries its **own** 98-shader set (MM_Hair has 115) because the static switches change the compiled code: Max and Chloe02 share the identical pixel shader (all strand maps on),
+Chloe01 / ChloeChild01 / ChloeWheelchair01 have `Enable Strand Map for Scatter` off, Victoria additionally has the second-specular strand map off. `Enable Pixel Depth Offset` is off everywhere;
+`Use Base Color Map` and `Use Roughness Map` are on everywhere. Decompiled pixel shaders of the three distinct permutations are in `decompiled_shaders/MM_Hair_permutations/`, each with its scalar slot list.
+Reading those lists against the shaders (list entry i = constant-buffer component i; the tangent-map tiling is entry 0) confirms the formulas already in the add-on and shows what a disabled strand map does:
+- enabled map: `s = 1 - (1 - tex(uv x Tile)) ^ Power`, then Scatter Weight / Specular Weight / Second Specular Weight multiply `s` (clamped to 0..1) and Roughness = `lerp(Min, Max, s_rough)`;
+- **disabled map: the factor is 1**, so the pin is just `clamp(Weight)` (Scatter Weight 0.3 on Chloe01, Child and Wheelchair; Second Specular Weight 1 on Victoria) - the add-on skips the strand node in that case;
+- `Desat` (0.01 on all of these) is `clamp(lerp(colour, luma(0.3, 0.59, 0.11), Desat))` on the base-colour map; the add-on additionally applies its hair calibration (see above);
+- `Second Specular Shift` (2.5 default, Max 2.5, Victoria 0.64) is not read by the base-pass shader; it only drives the hair shading model's lighting, so it has no Blender counterpart.
+Instance values: Max Roughness 0.35 - 0.5 (strand x4), Specular 1.6, Scatter 1.26 (strand x1.5), Second Specular 2 (shift 2.5); Chloe01 0.2 - 0.6, Spec 0.7, Scatter 0.3, Second 2.5; Chloe02 0.3 - 0.44, Spec 1, Scatter 3.1 (strand), Second 2.5;
+ChloeChild01 0.3 - 0.5, tile 15, Spec 0.6, Scatter 0.25, Second 1; ChloeWheelchair01 0.35 - 0.45, Spec 1, Scatter 0.3, Second 1; Victoria01 0.35 - 0.63, Spec 2.3 with her own strand map, Second Specular Shift 0.64.
+Iris textures aside, base-colour maps: T_Chloe01_Hair_BC, T_ChloeUnderwear01_Hair_BC (Chloe02), T_ChloeChild_Hair_BC, T_ChloeWheelChair_Hair_BC.
+`MM_Hair` and `MI_Max01_Hair` were re-supplied byte-identical.
+
+*Applied in the add-on:* the exact `Desat` step runs before the (separate, calibrated) hair saturation/value node, and the second specular (clearcoat) is `clamp(s_specular x Second Specular Weight) x 0.04` when `Enable Strand Map for Second Specular` is on, or `clamp(weight) x 0.04` when it is off (Victoria).
