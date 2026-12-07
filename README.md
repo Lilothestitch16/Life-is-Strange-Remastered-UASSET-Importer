@@ -187,6 +187,11 @@ The exporter **patches the original .uasset** of everything you imported: it re-
 
 Limits: meshes must keep their vertex count and triangles (edit, don't add or delete; objects from a split import are matched through the `ue_vid` vertex attribute); a skin weight can only use bones of its section's bone set; bounds, LOD1+ and the Skeleton asset's bone transforms are not rewritten; PhysicsAsset properties stored as the default value (zero Center, identity Rotation, Pos1 = 0) cannot be added in place and are reported; convex hulls are not exported. The output has not been loaded in the game or the engine: keep your originals.
 
+
+## Morph targets
+
+**Import Morph Targets** (import dialog, on by default) turns every `MorphTarget` export of a SkeletalMesh package into a shape key (a *Basis* key plus one key per morph, value 0, range 0..1). Split imports get the keys on each part that the morph touches. Only LOD0 position deltas are used; tangent deltas are ignored. The exporter does not write morph targets back.
+
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ce84505-f1da-4c01-b1c6-2c2509ed1434" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/18c32316-ed5f-45aa-9e05-3f69f6cc2a43" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a756da94-b926-4225-a8a9-5c5fbc438b17" />

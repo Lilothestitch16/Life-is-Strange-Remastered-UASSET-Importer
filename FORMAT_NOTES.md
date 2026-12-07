@@ -707,3 +707,8 @@ The JSON exports (MM_Eye plus ten instances) carry parameter names, defaults and
 * Encoders: BC1 = inset bounding box endpoints (3-colour mode when alpha < 128 texels exist), BC3 = BC4 alpha + BC1 colour, BC5 = two BC4, BC4 = block min/max 8-value mode. Mean error against the source image about 0.9 / 255 on the sample textures.
 * Physics: a tagged-property walker records the byte position of each value (`walk_tagged`); only floats that exist in the template are overwritten, and only when they differ from the stored value.
 * Meshes: positions are float32 at the position buffer, packed tangents are 8 (or 16 hi-precision) bytes per vertex with TangentZ in the second half, UVs half or full float, skin weights are `[local bone index x k][uint8 weight x k]` per vertex through the section bone map, weights re-quantised to sum to 255.
+
+
+## MorphTarget export (SkeletalMesh packages)
+
+After the tagged properties (`BaseSkelMesh` = 1-based export index of the mesh): int32 object-guid flag (0), FStripDataFlags (2 bytes), int32 LOD count, then per LOD model: int32 delta count, `count x 28` bytes (FVector PositionDelta in cm, FVector TangentZDelta, uint32 SourceIdx = vertex index in the LOD0 render vertex buffer, i.e. the importer's vertex id), int32 NumVertices, int32 SectionIndices count + values, int32 bGeneratedByEngine. Verified on CH_M_Chloe01 (48 morphs, e.g. Cheek_Puffer_L: 600 deltas, max 0.625 cm).

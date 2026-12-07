@@ -3692,6 +3692,65 @@ def _hair_occlusion(verts, faces, tri_mat, mats):
         return None
 
 
+def parse_morph_targets(pkg, mesh_exp):
+    """MorphTarget exports of a SkeletalMesh package -> [(name, vertex indices (n,), position deltas (n,3) in UE cm)].
+    Layout after the tagged properties (BaseSkelMesh): int32 object-guid flag, FStripDataFlags (2 bytes), int32 LOD count,
+    then per LOD model: int32 delta count, deltas of 28 bytes (FVector PositionDelta, FVector TangentZDelta, uint32
+    SourceIdx = vertex index in the LOD's render vertex buffer), int32 NumVertices, int32[] SectionIndices, bool."""
+    out = []
+    me_idx = pkg.exports.index(mesh_exp) + 1
+    dt = np.dtype([('p', '<f4', 3), ('t', '<f4', 3), ('i', '<u4')])
+    for e in pkg.exports:
+        if pkg.class_name(e) != "MorphTarget":
+            continue
+        try:
+            blob = pkg.export_blob(e)
+            r = Reader(blob)
+            props = read_tagged(pkg, r, len(blob))
+            base = props.get("BaseSkelMesh")
+            if isinstance(base, int) and base != me_idx:
+                continue
+            p = r.p + 4 + 2
+            nlod = struct.unpack_from('<i', blob, p)[0]
+            n = struct.unpack_from('<i', blob, p + 4)[0]
+            if nlod < 1 or n < 0 or p + 8 + n * 28 > len(blob):
+                continue
+            d = np.frombuffer(blob, dt, n, p + 8)
+            out.append((e["name"], d['i'].astype(np.int64), np.array(d['p'], np.float32)))
+        except Exception as ex:
+            print("[uasset] morph target %s: %s" % (e["name"], ex))
+    return out
+
+
+def add_morph_shape_keys(obj, vmap, N, morphs, scale):
+    """One relative shape key per morph target that touches the object's vertices (Basis first)."""
+    me = obj.data
+    nv = len(me.vertices)
+    if not morphs or nv == 0:
+        return 0
+    vid = np.arange(N) if vmap is None else np.asarray(vmap)
+    if len(vid) != nv:
+        return 0
+    basis = np.empty(nv * 3, np.float32)
+    me.vertices.foreach_get("co", basis)
+    basis = basis.reshape(-1, 3)
+    mir = np.array([1.0, -1.0, 1.0], np.float32) * np.float32(scale)
+    made = 0
+    for name, idx, dp in morphs:
+        ok = idx < N
+        dense = np.zeros((N, 3), np.float32)
+        dense[idx[ok]] = dp[ok]
+        d = dense[vid]
+        if not d.any():
+            continue
+        if made == 0:
+            obj.shape_key_add(name="Basis", from_mix=False)
+        sk = obj.shape_key_add(name=name, from_mix=False)
+        sk.data.foreach_set("co", (basis + d * mir).ravel())
+        made += 1
+    return made
+
+
 def build_object(name, md, scale, use_normals, bl_materials, face_mask=None):
     """Create one mesh object. face_mask (bool per triangle of md["faces"]) builds only those triangles (split import);
     returns (object, vmap) where vmap lists the md vertex index of every new vertex (None = all, in order)."""
@@ -4234,6 +4293,14 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report, allow_split=True):
         o["ue_source"] = pkg.path
         o["ue_export"] = exp["name"]
         o["ue_class"] = cls
+    if skeletal and getattr(opt, "import_morphs", True):
+        try:
+            morphs = parse_morph_targets(pkg, exp)
+            if morphs:
+                counts = [add_morph_shape_keys(o, vm, md["offs"]["N"], morphs, opt.scale) for o, vm in parts]
+                report({'INFO'}, "%s: %d morph target(s) imported as shape keys" % (exp["name"], max(counts)))
+        except Exception as ex:
+            report({'WARNING'}, "%s: morph targets failed: %s" % (exp["name"], ex))
     created = [o for o, _ in parts]
 
     arm = None
@@ -5515,6 +5582,10 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
     use_normals: BoolProperty(name="Import Normals", default=True)
     import_skeleton: BoolProperty(name="Import Skeleton + Weights", default=True)
     import_materials: BoolProperty(name="Import Materials", default=True)
+    import_morphs: BoolProperty(
+        name="Import Morph Targets", default=True,
+        description="Create a shape key for every MorphTarget stored in a SkeletalMesh package (facial expressions etc.). "
+                    "Values start at 0; the position deltas are applied to LOD0")
     use_skeleton_asset: BoolProperty(
         name="Use Full Skeleton Asset", default=True,
         description="Build the armature from the shared Skeleton asset (all bones, e.g. unused facial bones) "
