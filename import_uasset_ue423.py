@@ -1,9 +1,9 @@
 bl_info = {
     "name": "UE 4.23 .uasset Importer (Life is Strange Remastered)",
     "author": "community",
-    "version": (0, 5, 0),
+    "version": (0, 6, 0),
     "blender": (2, 93, 0),
-    "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23) and Unreal Texture / Material (.uasset)",
+    "location": "File > Import > Unreal Asset / Map (.uasset, .umap, UE 4.23) and Unreal Texture / Material (.uasset); File > Export > UE 4.23 Asset patch",
     "description": "Imports StaticMesh / SkeletalMesh (optionally split by material or section), PhysicsAsset "
                    "and .umap levels from cooked UE4.23 packages with armature, skin weights, materials, lights and volumes",
     "category": "Import-Export",
@@ -344,6 +344,24 @@ def find_position_buffers(blob):
     return sorted(set(found))
 
 
+def uv_layout(blob, p, N):
+    """Byte layout of the FStaticMeshVertexBuffer at p: dict(tan, tan_stride, hi_tan, uv, uv_stride, full_uv, ntex) or None."""
+    try:
+        p += 2
+        ntex, nv, full_uv, hi_tan = struct.unpack_from('<4i', blob, p)
+        p += 16
+        if nv != N or not (0 <= ntex <= 8):
+            return None
+        es, cnt = struct.unpack_from('<2i', blob, p)
+        tan = p + 8
+        p += 8 + es * cnt
+        es2, cnt2 = struct.unpack_from('<2i', blob, p)
+        return {'tan': tan, 'tan_stride': es, 'hi_tan': hi_tan, 'uv': p + 8, 'uv_stride': es2, 'full_uv': full_uv,
+                'ntex': ntex}
+    except struct.error:
+        return None
+
+
 def parse_uv_buffer(blob, p, N):
     """FStaticMeshVertexBuffer: tangents + texcoords -> (normals, uvs, end)"""
     try:
@@ -557,7 +575,7 @@ def find_skel_sections(blob, start, N, nbones, nmat):
 
 
 # ---- skin weights ---------------------------------------------------------
-def find_skin_weights(blob, N, lo):
+def find_skin_weights(blob, N, lo, want_off=False):
     """FSkinWeightVertexBuffer: per vertex [bone idx x k][weight x k], k = 4 or 8."""
     for shift in range(4):
         n = (len(blob) - shift) // 4
@@ -578,6 +596,8 @@ def find_skin_weights(blob, N, lo):
             k = stride // 2
             w = arr[:, k:]
             if (w.astype(np.int32).sum(axis=1) == 255).mean() > 0.9:
+                if want_off:
+                    return arr[:, :k].copy(), w.copy(), ds, stride
                 return arr[:, :k].copy(), w.copy()
     return None
 
@@ -868,12 +888,15 @@ def extract_mesh(pkg, exp, skeletal):
 
     out = {"pos": pos, "normals": normals, "uvs": uvs, "faces": faces, "skeleton_ref": skel_ref,
            "tri_mat": tri_mat, "slots": slots, "skeleton": skel,
-           "sections": sections, "bones": None, "weights": None}
+           "sections": sections, "bones": None, "weights": None,
+           "offs": {"pos": start, "N": N, "uv": uv_layout(blob, end_pos, N), "skin": None}}
 
     if skeletal and skel:
-        sw = find_skin_weights(blob, N, end_pos)
+        sw = find_skin_weights(blob, N, end_pos, True)
         if sw is not None:
-            local, weights = sw
+            local, weights, sw_off, sw_stride = sw
+            out["offs"]["skin"] = (sw_off, sw_stride)
+            out["local_bones"] = local
             glob = local.astype(np.int64)
             if sections:
                 for s in sections:
@@ -1502,6 +1525,7 @@ class Ctx:
             self.export_texture(tname, res)
         w, h, rgba = res[:3]
         img = bpy.data.images.new(tname, w, h, alpha=True)
+        img["ue_source"] = f
         buf = np.empty(rgba.shape, np.float32)
         np.multiply(rgba[::-1], np.float32(1.0 / 255.0), out=buf)
         img.pixels.foreach_set(buf.ravel())
@@ -3713,6 +3737,10 @@ def build_object(name, md, scale, use_normals, bl_materials, face_mask=None):
         attr = mesh.attributes.new("ue_hair_occ", 'FLOAT', 'POINT')
         attr.data.foreach_set("value", occ if vmap is None else occ[vmap])
 
+    vid = mesh.attributes.new("ue_vid", 'INT', 'POINT')           # source vertex index (used by the exporter)
+    vid.data.foreach_set("value", (np.arange(len(verts_all)) if vmap is None else vmap).astype(np.int32))
+    mesh["ue_vcount"] = int(len(verts_all))
+
     uvs = md["uvs"] if (md["uvs"] is None or vmap is None) else md["uvs"][vmap]
     if uvs is not None:
         layer = mesh.uv_layers.new(name="UVMap")
@@ -4202,6 +4230,10 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report, allow_split=True):
             parts.append(build_object("%s_%s" % (exp["name"], label), md, opt.scale, opt.use_normals, bl_mats, mask))
     else:
         parts.append(build_object(exp["name"], md, opt.scale, opt.use_normals, bl_mats))
+    for o, _ in parts:
+        o["ue_source"] = pkg.path
+        o["ue_export"] = exp["name"]
+        o["ue_class"] = cls
     created = [o for o, _ in parts]
 
     arm = None
@@ -4281,7 +4313,7 @@ def parse_physics_asset(pkg):
     pa = next((e for e in pkg.exports if pkg.class_name(e) == "PhysicsAsset"), None)
     if pa is None:
         return None
-    out = {"name": pa["name"], "bodies": [], "constraints": []}
+    out = {"name": pa["name"], "bodies": [], "constraints": [], "path": pkg.path}
     for exp in pkg.exports:
         cls = pkg.class_name(exp)
         if cls not in ("SkeletalBodySetup", "PhysicsConstraintTemplate"):
@@ -4291,13 +4323,13 @@ def parse_physics_asset(pkg):
         if cls == "SkeletalBodySetup":
             geom = props.get("AggGeom") or {}
             shapes = []
-            for el in geom.get("BoxElems") or []:
-                shapes.append({"type": "box", "matrix": _ue_elem_matrix(el),
+            for _i, el in enumerate(geom.get("BoxElems") or []):
+                shapes.append({"type": "box", "matrix": _ue_elem_matrix(el), "idx": _i,
                                "size": (float(el.get("X", 0.0)), float(el.get("Y", 0.0)), float(el.get("Z", 0.0)))})
-            for el in geom.get("SphereElems") or []:
-                shapes.append({"type": "sphere", "matrix": _ue_elem_matrix(el), "radius": float(el.get("Radius", 0.0))})
-            for el in geom.get("SphylElems") or geom.get("CapsuleElems") or []:
-                shapes.append({"type": "sphyl", "matrix": _ue_elem_matrix(el),
+            for _i, el in enumerate(geom.get("SphereElems") or []):
+                shapes.append({"type": "sphere", "matrix": _ue_elem_matrix(el), "idx": _i, "radius": float(el.get("Radius", 0.0))})
+            for _i, el in enumerate(geom.get("SphylElems") or geom.get("CapsuleElems") or []):
+                shapes.append({"type": "sphyl", "matrix": _ue_elem_matrix(el), "idx": _i,
                                "radius": float(el.get("Radius", 0.0)), "length": float(el.get("Length", 0.0))})
             for el in geom.get("ConvexElems") or []:
                 vd, idx = el.get("VertexData"), el.get("IndexData")
@@ -4314,7 +4346,7 @@ def parse_physics_asset(pkg):
             if not b1 or not b2:
                 continue
             out["constraints"].append({
-                "name": str(di.get("JointName") or exp["name"]), "bone1": str(b1), "bone2": str(b2),
+                "export": exp["name"], "name": str(di.get("JointName") or exp["name"]), "bone1": str(b1), "bone2": str(b2),
                 "frame1": _ue_frame(di.get("Pos1"), di.get("PriAxis1"), di.get("SecAxis1")),
                 "frame2": _ue_frame(di.get("Pos2"), di.get("PriAxis2"), di.get("SecAxis2"))})
     return out
@@ -4525,6 +4557,10 @@ def build_physics(ctx_name, pa, opt, report):
                 obj["ue_physics"] = "body"
                 obj["ue_bone"] = bn
                 obj["ue_shape"] = sh["type"]
+                obj["ue_source"] = pa["path"]
+                obj["ue_export"] = body["name"]
+                obj["ue_shape_index"] = int(sh.get("idx", -1))
+                obj["ue_scale"] = float(scale)
                 if body["no_collision"]:
                     obj["ue_collision_disabled"] = True
                 _parent_to_bone(obj, arm, bn, Bw @ _bl_matrix_from_ue(sh["matrix"], scale))
@@ -4540,6 +4576,9 @@ def build_physics(ctx_name, pa, opt, report):
             obj.empty_display_size = 4.0 * scale
             coll.objects.link(obj)
             obj["ue_physics"] = "constraint"
+            obj["ue_source"] = pa["path"]
+            obj["ue_export"] = c["export"]
+            obj["ue_scale"] = float(scale)
             obj["ue_bone1"] = b1                       # child (the bone the frame is attached to)
             obj["ue_bone2"] = b2                       # parent
             Bw = arm.matrix_world @ arm.data.bones[b1].matrix_local
@@ -4548,6 +4587,889 @@ def build_physics(ctx_name, pa, opt, report):
     if missing:
         report({'WARNING'}, "%s: bones not in the armature (skipped): %s" % (pa["name"], ", ".join(sorted(missing)[:8])))
     return made
+
+
+# ==========================================================================
+# Exporter: package repacking
+# ==========================================================================
+# A cooked package from this game is [header][export 0][export 1]...[bulk payload region][4-byte tag]; the header ends at
+# TotalHeaderSize and holds the name / import / export tables. Exports are patched in a copy of the source package:
+# the header bytes stay as they are, only each export's SerialSize / SerialOffset (and BulkDataStartOffset) are
+# recomputed. A package with a separate .uexp is written back as .uasset (header) + .uexp (the rest).
+def _scan_summary(d):
+    """Positions of the offset fields of a UE4 package summary -> dict (see FPackageFileSummary)."""
+    p = 0
+
+    def i32():
+        nonlocal p
+        v = struct.unpack_from('<i', d, p)[0]
+        p += 4
+        return v
+
+    def fstr():
+        nonlocal p
+        n = i32()
+        p += n if n > 0 else -2 * n
+
+    F = {}
+    if struct.unpack_from('<I', d, 0)[0] != PACKAGE_TAG:
+        raise ValueError("not a UE4 package")
+    p = 4
+    legacy = i32()
+    if legacy != -4:
+        i32()
+    ue4 = i32()
+    i32()
+    if legacy <= -2:
+        for _ in range(i32()):
+            p += 20
+            if legacy > -6:
+                fstr()
+    ue = ue4 or 517
+    F["total_header"] = p
+    i32()
+    fstr()
+    flags = struct.unpack_from('<I', d, p)[0]
+    p += 4
+    p += 8                                          # name count / offset
+    if ue >= 516 and not (flags & 0x80000000):
+        fstr()
+    if ue >= 459:
+        p += 8
+    F["export_off"] = p + 4
+    p += 8
+    p += 8                                          # imports
+    p += 4                                          # depends
+    if ue >= 384:
+        p += 8
+    if ue >= 510:
+        p += 4
+    p += 4                                          # thumbnail table
+    p += 16                                         # guid
+    p += 8 * i32()                                  # generations
+    return F, p, legacy, ue
+
+
+def _scan_summary_tail(d):
+    """Position of BulkDataStartOffset (int64) in the summary."""
+    F, p, legacy, ue = _scan_summary(d)
+
+    def i32():
+        nonlocal p
+        v = struct.unpack_from('<i', d, p)[0]
+        p += 4
+        return v
+
+    def fstr():
+        nonlocal p
+        n = i32()
+        p += n if n > 0 else -2 * n
+
+    for _ in range(2 if ue >= 444 else 1):
+        p += 10
+        fstr()
+    p += 4
+    p += 16 * i32()
+    p += 4
+    for _ in range(i32()):
+        fstr()
+    if legacy > -7:
+        p += 4
+    p += 4                                          # asset registry data offset
+    return p                                        # BulkDataStartOffset
+
+
+class PackagePatch:
+    """Rebuild a package with some exports replaced. new_blobs: {export index: bytes}; payload: bytes of the bulk
+    region that follows the exports (None keeps the original region)."""
+
+    def __init__(self, pkg):
+        self.pkg = pkg
+        self.d = pkg.data
+        self.uexp = os.path.exists(os.path.splitext(pkg.path)[0] + ".uexp")
+        F, _p, _l, _u = _scan_summary(self.d)
+        self.export_table = struct.unpack_from('<i', self.d, F["export_off"])[0]
+        self.bulk_field = _scan_summary_tail(self.d) + 8
+        self.hdr = pkg.total_header_size
+        ex = pkg.exports
+        self.gaps = []
+        pos = self.hdr
+        for e in ex:
+            self.gaps.append(self.d[pos:e["offset"]] if e["offset"] > pos else b"")
+            pos = e["offset"] + e["size"]
+        self.tail = self.d[pos:]                  # bulk payload region + package tag
+        self.exports_end = pos
+        self.tag = self.d[-4:]
+        self.bulk_start = struct.unpack_from('<q', self.d, self.bulk_field)[0]
+        if self.bulk_start != self.exports_end and self.bulk_start != len(self.d) - 4 - (len(self.tail) - 4):
+            self.bulk_start = -1                              # unknown layout: leave the field alone
+
+    def build(self, new_blobs, payload=None):
+        """-> (header_bytes, body_bytes); body = exports + payload + tag."""
+        hdr = bytearray(self.d[:self.hdr])
+        body = bytearray()
+        pos = self.hdr
+        for i, e in enumerate(self.pkg.exports):
+            gap = self.gaps[i]
+            body += gap
+            pos += len(gap)
+            blob = new_blobs.get(i)
+            if blob is None:
+                blob = self.d[e["offset"]:e["offset"] + e["size"]]
+            ent = self.export_table + 104 * i
+            struct.pack_into('<qq', hdr, ent + 28, len(blob), pos)
+            body += blob
+            pos += len(blob)
+        if self.bulk_start == self.exports_end:           # bulk region starts where the exports end
+            struct.pack_into('<q', hdr, self.bulk_field, pos)
+        if payload is None:
+            body += self.tail
+        else:
+            body += payload + self.tag
+        return bytes(hdr), bytes(body)
+
+    def write(self, out_path, new_blobs, payload=None):
+        hdr, body = self.build(new_blobs, payload)
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        if self.uexp:
+            with open(out_path, "wb") as f:
+                f.write(hdr)
+            with open(os.path.splitext(out_path)[0] + ".uexp", "wb") as f:
+                f.write(body)
+        else:
+            with open(out_path, "wb") as f:
+                f.write(hdr + body)
+
+
+# ==========================================================================
+# Exporter: texture encoding (BC1 / BC3 / BC5 / BGRA8 / G8) and Texture2D rebuild
+# ==========================================================================
+def _to_blocks(img):
+    """(h, w, c) -> (n_blocks, 16, c); edge texels are replicated up to a multiple of 4."""
+    h, w, c = img.shape
+    ph, pw = (-h) % 4, (-w) % 4
+    if ph or pw:
+        img = np.pad(img, ((0, ph), (0, pw), (0, 0)), mode='edge')
+    h, w = img.shape[:2]
+    return img.reshape(h // 4, 4, w // 4, 4, c).transpose(0, 2, 1, 3, 4).reshape(-1, 16, c)
+
+
+def _code565(rgb):
+    """float (n,3) 0..255 -> uint16 RGB565 code"""
+    r = np.clip(np.rint(rgb[:, 0] * 31.0 / 255.0), 0, 31).astype(np.uint16)
+    g = np.clip(np.rint(rgb[:, 1] * 63.0 / 255.0), 0, 63).astype(np.uint16)
+    b = np.clip(np.rint(rgb[:, 2] * 31.0 / 255.0), 0, 31).astype(np.uint16)
+    return (r << 11) | (g << 5) | b
+
+
+def _bc1_encode(blk, use_alpha):
+    """blk (n,16,4) uint8 RGBA -> (n,8) uint8. Endpoints = inset bounding box of the block's colours (like stb_dxt's
+    quick mode); with use_alpha, blocks that contain texels with alpha < 128 use the 3-colour + transparent mode."""
+    n = len(blk)
+    out = np.empty((n, 8), np.uint8)
+    for a in range(0, n, 1 << 15):
+        out[a:a + (1 << 15)] = _bc1_encode_chunk(blk[a:a + (1 << 15)], use_alpha)
+    return out
+
+
+def _bc1_encode_chunk(blk, use_alpha):
+    n = len(blk)
+    rgb = blk[:, :, :3].astype(np.float32)
+    trans = (blk[:, :, 3] < 128) if use_alpha else np.zeros((n, 16), bool)
+    has_t = trans.any(axis=1)
+    big = np.float32(1e9)
+    opaque = ~trans
+    lo = np.where(opaque[:, :, None], rgb, big).min(axis=1)
+    hi = np.where(opaque[:, :, None], rgb, -big).max(axis=1)
+    allt = ~opaque.any(axis=1)
+    lo[allt] = 0
+    hi[allt] = 0
+    inset = (hi - lo) / 16.0
+    hi4, lo4 = hi - inset, lo + inset
+    hi4 = np.where(has_t[:, None], hi, hi4)         # 3-colour mode: no inset (endpoints are exact)
+    lo4 = np.where(has_t[:, None], lo, lo4)
+    cmax, cmin = _code565(hi4), _code565(lo4)
+    c0 = np.where(has_t, np.minimum(cmax, cmin), np.maximum(cmax, cmin))     # 4-colour: c0 > c1; 3-colour: c0 <= c1
+    c1 = np.where(has_t, np.maximum(cmax, cmin), np.minimum(cmax, cmin))
+    p0, p1 = _expand565(c0).astype(np.int32), _expand565(c1).astype(np.int32)
+    pal = np.empty((n, 4, 3), np.int32)
+    pal[:, 0], pal[:, 1] = p0, p1
+    pal[:, 2] = np.where(has_t[:, None], (p0 + p1) // 2, (2 * p0 + p1 + 1) // 3)
+    pal[:, 3] = np.where(has_t[:, None], 0, (p0 + 2 * p1 + 1) // 3)
+    d = ((rgb[:, :, None, :] - pal[:, None, :, :].astype(np.float32)) ** 2).sum(axis=3)      # (n,16,4)
+    d[:, :, 3] = np.where(has_t[:, None], np.inf, d[:, :, 3])
+    idx = d.argmin(axis=2).astype(np.uint32)
+    idx[trans] = 3
+    same = (c0 == c1) & ~has_t
+    idx[same] = 0
+    bits = (idx << _SHIFTS16).sum(axis=1).astype(np.uint32)
+    out = np.empty((n, 8), np.uint8)
+    out[:, 0], out[:, 1] = c0 & 255, c0 >> 8
+    out[:, 2], out[:, 3] = c1 & 255, c1 >> 8
+    out[:, 4:8] = bits[:, None].view(np.uint8).reshape(n, 4) if False else np.stack(
+        [(bits >> (8 * k)) & 255 for k in range(4)], axis=1).astype(np.uint8)
+    return out
+
+
+def _bc4_encode(v):
+    """v (n,16) uint8 -> (n,8) uint8: 8-value mode, endpoints = block max / min."""
+    n = len(v)
+    out = np.zeros((n, 8), np.uint8)
+    for a in range(0, n, 1 << 15):
+        vv = v[a:a + (1 << 15)].astype(np.float32)
+        a0, a1 = vv.max(axis=1), vv.min(axis=1)
+        pal = np.empty((len(vv), 8), np.float32)
+        pal[:, 0], pal[:, 1] = a0, a1
+        for i in range(1, 7):
+            pal[:, i + 1] = ((7 - i) * a0 + i * a1) / 7.0
+        pal = np.rint(pal)
+        idx = np.abs(vv[:, :, None] - pal[:, None, :]).argmin(axis=2).astype(np.uint64)
+        idx[(a0 == a1)] = 0
+        bits = (idx << (3 * np.arange(16, dtype=np.uint64))).sum(axis=1)
+        o = out[a:a + (1 << 15)]
+        o[:, 0], o[:, 1] = a0.astype(np.uint8), a1.astype(np.uint8)
+        for k in range(6):
+            o[:, 2 + k] = ((bits >> np.uint64(8 * k)) & np.uint64(255)).astype(np.uint8)
+    return out
+
+
+def encode_pixels(fmt, rgba):
+    """rgba (h,w,4) uint8 (top row first) -> bytes of one mip in pixel format fmt (inverse of decode_pixels)."""
+    h, w = rgba.shape[:2]
+    if fmt == "PF_B8G8R8A8":
+        return np.ascontiguousarray(rgba[:, :, [2, 1, 0, 3]]).tobytes()
+    if fmt == "PF_G8":
+        return np.ascontiguousarray(rgba[:, :, 0]).tobytes()
+    blk = _to_blocks(rgba)
+    if fmt == "PF_DXT1":
+        return _bc1_encode(blk, True).tobytes()
+    if fmt == "PF_DXT5":
+        col = _bc1_encode(blk, False)
+        al = _bc4_encode(blk[:, :, 3])
+        return np.concatenate([al, col], axis=1).tobytes()
+    if fmt == "PF_BC5":
+        return np.concatenate([_bc4_encode(blk[:, :, 0]), _bc4_encode(blk[:, :, 1])], axis=1).tobytes()
+    raise ValueError("cannot encode " + fmt)
+
+
+def make_mips(rgba, normal_map=False):
+    """Box-filtered mip chain down to 1x1 (list of (h, w, 4) uint8 arrays, level 0 first)."""
+    mips = [rgba]
+    cur = rgba
+    while cur.shape[0] > 1 or cur.shape[1] > 1:
+        h, w = cur.shape[:2]
+        x = cur.astype(np.float32)
+        if h % 2:
+            x = np.concatenate([x, x[-1:]], axis=0)
+        if w % 2:
+            x = np.concatenate([x, x[:, -1:]], axis=1)
+        if h == 1:
+            x = np.concatenate([x, x], axis=0)
+        if w == 1:
+            x = np.concatenate([x, x], axis=1)
+        if normal_map:
+            v = x[:, :, :3] / 127.5 - 1.0
+            v[:, :, 2] = np.sqrt(np.clip(1.0 - v[:, :, 0] ** 2 - v[:, :, 1] ** 2, 0, 1))
+            v = (v[0::2, 0::2] + v[1::2, 0::2] + v[0::2, 1::2] + v[1::2, 1::2])
+            v /= np.maximum(np.linalg.norm(v, axis=2, keepdims=True), 1e-6)
+            nxt = np.empty(v.shape[:2] + (4,), np.float32)
+            nxt[:, :, :3] = (v + 1.0) * 127.5
+            nxt[:, :, 3] = 255
+        else:
+            nxt = (x[0::2, 0::2] + x[1::2, 0::2] + x[0::2, 1::2] + x[1::2, 1::2]) * 0.25
+        cur = np.clip(np.rint(nxt), 0, 255).astype(np.uint8)
+        mips.append(cur)
+    return mips
+
+
+def build_texture_export(pkg, exp, rgba, fmt=None):
+    """Replace the pixels of a cooked Texture2D export. rgba (h,w,4) uint8, top row first.
+    -> (new export blob, payload bytes for the bulk region). The properties and the layout conventions of the template are
+    kept: the mips the template stored in the bulk region (flags 0x401) go to the region again, the small tail mips stay
+    inline (flags 0x48), a template with mips in a .ubulk is rewritten with all mips inline."""
+    blob = pkg.export_blob(exp)
+    r = Reader(blob)
+    read_tagged(pkg, r, len(blob))
+    p0 = r.p
+    p = p0
+    if struct.unpack_from('<i', blob, p)[0]:
+        p += 16
+    p += 8
+    if struct.unpack_from('<i', blob, p)[0] != 1:
+        raise ValueError("%s is not a cooked texture" % exp["name"])
+    head_end = p + 4 + 16                            # cooked flag, pixel format FName, skip offset
+    p = head_end
+    sx, sy, packed = struct.unpack_from('<3i', blob, p)
+    p += 12
+    n = struct.unpack_from('<i', blob, p)[0]
+    old_fmt = blob[p + 4:p + 4 + n - 1].decode("latin-1")
+    p += 4 + n
+    first, nmips = struct.unpack_from('<2i', blob, p)
+    p += 8
+    inline_tail = 0                                  # how many trailing mips the template keeps inline
+    for _ in range(nmips):
+        cooked, flags, cnt, sod = struct.unpack_from('<4i', blob, p)
+        p += 24
+        if flags & 0x40 or not (flags & 0x501):
+            inline_tail += 1
+            p += sod
+        else:
+            inline_tail = 0
+        p += 12
+    tail = blob[p:]
+    fmt = fmt or old_fmt
+    if fmt == "PF_DXT3":
+        fmt = "PF_DXT5"
+    if fmt not in ("PF_DXT1", "PF_DXT5", "PF_BC5", "PF_B8G8R8A8", "PF_G8"):
+        fmt = "PF_B8G8R8A8"
+    h, w = rgba.shape[:2]
+    mips = make_mips(rgba, normal_map=(fmt == "PF_BC5"))
+    datas = [encode_pixels(fmt, mm) for mm in mips]
+    k_inline = max(1, min(inline_tail, len(mips))) if inline_tail else 0
+    if inline_tail == 0:                            # everything inline in the template
+        k_inline = len(mips)
+    out = bytearray(blob[:head_end])
+    skip_pos = head_end - 8
+    out += struct.pack('<3i', w, h, packed)
+    fb = fmt.encode("latin-1") + b"\0"
+    out += struct.pack('<i', len(fb)) + fb
+    out += struct.pack('<2i', 0, len(mips))
+    payload = bytearray()
+    for i, (mm, d) in enumerate(zip(mips, datas)):
+        mh, mw = mm.shape[:2]
+        if i >= len(mips) - k_inline:               # inline mip
+            out += struct.pack('<4i', 1, 0x48 if inline_tail else 0x40, len(d), len(d))
+            out += struct.pack('<q', exp["offset"] + len(out) + 8) + d
+        else:
+            out += struct.pack('<4i', 1, 0x401, len(d), len(d)) + struct.pack('<q', len(payload))
+            payload += d
+        out += struct.pack('<3i', mw, mh, 1)
+    struct.pack_into('<q', out, skip_pos, exp["offset"] + len(out) + 4)
+    out += tail
+    return bytes(out), bytes(payload)
+
+
+# ==========================================================================
+# Exporter: in-place patching of physics assets and meshes
+# ==========================================================================
+_BINARY_STRUCTS = set(_INPUT_STRUCTS) | {"LinearColor", "Vector", "Rotator", "Vector2D", "Quat", "Vector4", "Plane",
+                                         "Color", "Guid"}
+
+
+def walk_tagged(pkg, blob, p, end, depth=0):
+    """Like read_tagged but returns the byte positions: {name: {"t": tag, "pos": value offset, "fields": {...} |
+    "elems": [{...}] }}, and the position after the property list."""
+    r = Reader(blob, p)
+    out = {}
+    while r.p + 12 <= end:
+        t = read_tag_header(pkg, r)
+        if t is None:
+            break
+        start = r.p
+        node = {"t": t, "pos": start}
+        try:
+            if t["type"] == "StructProperty" and t["struct"] not in _BINARY_STRUCTS and depth < 6:
+                node["fields"], _ = walk_tagged(pkg, blob, start, start + t["size"], depth + 1)
+            elif t["type"] == "ArrayProperty" and t.get("inner") == "StructProperty" and depth < 6:
+                n = struct.unpack_from('<i', blob, start)[0]
+                r2 = Reader(blob, start + 4)
+                it = read_tag_header(pkg, r2)
+                q = r2.p
+                elems = []
+                if it["struct"] not in _BINARY_STRUCTS:
+                    for _ in range(n):
+                        f, q = walk_tagged(pkg, blob, q, start + t["size"], depth + 1)
+                        elems.append(f)
+                node["elems"] = elems
+        except Exception:
+            pass
+        r.p = start + t["size"]
+        key = t["name"] if t["index"] == 0 else "%s[%d]" % (t["name"], t["index"])
+        out[key] = node
+    return out, r.p
+
+
+def _ue_rotator_from_matrix(R):
+    """Inverse of ue_rotator_matrix: 3x3 -> (pitch, yaw, roll) degrees."""
+    R = np.asarray(R, float)
+    x = R[:, 0]
+    pitch = math.atan2(x[2], math.hypot(x[0], x[1]))
+    yaw = math.atan2(x[1], x[0])
+    sy = np.array([-math.sin(yaw), math.cos(yaw), 0.0])
+    roll = math.atan2(float(np.dot(R[:, 2], sy)), float(np.dot(R[:, 1], sy)))
+    return (math.degrees(pitch), math.degrees(yaw), math.degrees(roll))
+
+
+def _put_f32s(buf, pos, vals, old, tol, notes, what):
+    """Write floats at pos when they differ from the stored values (old) by more than tol. Returns True if written."""
+    if old is not None and all(abs(a - b) <= tol * max(1.0, abs(b)) for a, b in zip(vals, old)):
+        return False
+    struct.pack_into('<%df' % len(vals), buf, pos, *[float(v) for v in vals])
+    return True
+
+
+def patch_physics_blob(pkg, exp, edits, notes):
+    """edits: {"box"|"sphere"|"sphyl": {index: {"matrix": 4x4 UE (cm), "size": (x,y,z) | "radius", "length"}},
+               "constraint": {"frame1": 4x4 UE}}. Returns the new export blob (bytes) or None when nothing changed.
+    Only properties present in the template are rewritten (default values are not serialized by the engine, so a changed
+    value of an absent property cannot be added in place; it is reported)."""
+    blob = bytearray(pkg.export_blob(exp))
+    tree, _ = walk_tagged(pkg, blob, 0, len(blob))
+    r = Reader(blob)
+    props = read_tagged(pkg, r, len(blob))
+    changed = False
+
+    def setvec(fields, name, vec, tol):
+        nonlocal changed
+        nd = fields.get(name)
+        if nd is None:
+            if any(abs(c) > tol for c in vec) and not (name.startswith("PriAxis") and np.allclose(vec, (1, 0, 0), atol=1e-4)) \
+                    and not (name.startswith("SecAxis") and np.allclose(vec, (0, 0, 1), atol=1e-4)):
+                notes.append("%s: %s is at its default in the asset and cannot be changed in place" % (exp["name"], name))
+            return
+        old = struct.unpack_from('<3f', blob, nd["pos"])
+        if _put_f32s(blob, nd["pos"], vec, old, tol, notes, name):
+            changed = True
+
+    def setf(fields, name, v, tol):
+        nonlocal changed
+        nd = fields.get(name)
+        if nd is None:
+            if abs(v) > tol:
+                notes.append("%s: %s is at its default in the asset and cannot be changed in place" % (exp["name"], name))
+            return
+        old = struct.unpack_from('<f', blob, nd["pos"])
+        if _put_f32s(blob, nd["pos"], (v,), old, tol, notes, name):
+            changed = True
+
+    if "constraint" in edits:
+        di = (tree.get("DefaultInstance") or {}).get("fields")
+        if di is not None:
+            M = edits["constraint"]["frame1"]
+            setvec(di, "Pos1", M[:3, 3], 1e-3)
+            pri, sec = M[:3, 0] / (np.linalg.norm(M[:3, 0]) or 1), M[:3, 2] / (np.linalg.norm(M[:3, 2]) or 1)
+            setvec(di, "PriAxis1", pri, 1e-4)
+            setvec(di, "SecAxis1", sec, 1e-4)
+    geom = (tree.get("AggGeom") or {}).get("fields") or {}
+    for kind, key in (("box", "BoxElems"), ("sphere", "SphereElems"), ("sphyl", "SphylElems")):
+        elems = (geom.get(key) or geom.get("CapsuleElems" if kind == "sphyl" else key) or {}).get("elems") or []
+        for i, ed in (edits.get(kind) or {}).items():
+            if not 0 <= i < len(elems):
+                notes.append("%s: no %s element %d" % (exp["name"], kind, i))
+                continue
+            f = elems[i]
+            M = ed["matrix"]
+            setvec(f, "Center", M[:3, 3], 1e-3)
+            rot = _ue_rotator_from_matrix(M[:3, :3])
+            if "Rotation" in f:
+                old = struct.unpack_from('<3f', blob, f["Rotation"]["pos"])
+                if not np.allclose(ue_rotator_matrix(*old), M[:3, :3], atol=2e-4):
+                    struct.pack_into('<3f', blob, f["Rotation"]["pos"], *[float(a) for a in rot])
+                    changed = True
+            elif not np.allclose(np.eye(3), M[:3, :3], atol=2e-4):
+                notes.append("%s: Rotation is at its default in the asset and cannot be changed in place" % exp["name"])
+            if kind == "box":
+                for nm, v in zip("XYZ", ed["size"]):
+                    setf(f, nm, v, 1e-3)
+            else:
+                setf(f, "Radius", ed["radius"], 1e-3)
+                if kind == "sphyl":
+                    setf(f, "Length", ed["length"], 1e-3)
+    return bytes(blob) if changed else None
+
+
+def _pack_n8(v):
+    return np.clip(np.rint(v * 127.0), -127, 127).astype(np.int8)
+
+
+def patch_mesh_blob(blob, md, new, notes, name=""):
+    """Write changed vertex data of one mesh export in place (same vertex count / index buffer).
+    new: {"pos": (N,3) UE cm | None, "normals": (N,3) | None, "uvs": (N,2) | None, "bones": (N,k) global bone idx | None,
+          "weights": (N,k) float 0..1 | None, "mask": bool (N,) vertices present in Blender}. Returns bytes or None."""
+    buf = bytearray(blob)
+    offs, N = md["offs"], md["offs"]["N"]
+    mask = new.get("mask", np.ones(N, bool))
+    n_ch = {"pos": 0, "normals": 0, "uvs": 0, "skin": 0}
+    if new.get("pos") is not None:
+        a = np.frombuffer(buf, '<f4', N * 3, offs["pos"]).reshape(N, 3)
+        diff = mask & (np.abs(new["pos"] - a).max(axis=1) > 1e-3)
+        if diff.any():
+            a2 = np.frombuffer(buf, '<f4', N * 3, offs["pos"]).reshape(N, 3)
+            tmp = np.array(a2)
+            tmp[diff] = new["pos"][diff]
+            buf[offs["pos"]:offs["pos"] + N * 12] = tmp.astype('<f4').tobytes()
+            n_ch["pos"] = int(diff.sum())
+    lay = offs.get("uv")
+    if lay and new.get("normals") is not None and lay["tan_stride"] in (8, 16) and lay["tan_stride"] * N <= len(buf):
+        hi = lay["hi_tan"]
+        st = lay["tan_stride"]
+        dt, sc = ('<i2', 32767.0) if hi else ('<i1', 127.0)
+        t = np.frombuffer(buf, dt, N * (st // np.dtype(dt).itemsize), lay["tan"]).reshape(N, -1).astype(np.float32)
+        old_n = t[:, 4:7] / sc
+        old_n = old_n / np.maximum(np.linalg.norm(old_n, axis=1, keepdims=True), 1e-9)
+        nn = new["normals"]
+        ang = (old_n * nn).sum(axis=1)
+        diff = mask & (ang < 0.9997 if hi else ang < 0.9995)
+        if diff.any():
+            tx = t[:, 0:3] / sc
+            tx2 = tx - nn * (tx * nn).sum(axis=1, keepdims=True)           # keep the tangent perpendicular
+            ln = np.linalg.norm(tx2, axis=1, keepdims=True)
+            ln[ln < 1e-6] = 1.0
+            tx2 /= ln
+            t2 = t.copy()
+            t2[diff, 0:3] = np.rint(tx2[diff] * sc)
+            t2[diff, 4:7] = np.rint(nn[diff] * sc)
+            t2 = np.clip(t2, -sc, sc).astype(dt)
+            buf[lay["tan"]:lay["tan"] + N * st] = t2.tobytes()
+            n_ch["normals"] = int(diff.sum())
+    if lay and new.get("uvs") is not None and lay["ntex"] > 0 and lay["uv_stride"] * N <= len(buf):
+        dt = '<f4' if lay["full_uv"] else '<f2'
+        isz = np.dtype(dt).itemsize
+        per = None
+        total = None
+        try:
+            es, cnt = struct.unpack_from('<2i', buf, lay["uv"] - 8)
+            total = es * cnt
+        except struct.error:
+            pass
+        if total and total % N == 0:
+            per = total // N // isz
+            u = np.frombuffer(buf, dt, N * per, lay["uv"]).reshape(N, per).astype(np.float32)
+            diff = mask & (np.abs(u[:, :2] - new["uvs"]).max(axis=1) > (1e-4 if lay["full_uv"] else 2e-3))
+            if diff.any():
+                u2 = u.copy()
+                u2[diff, :2] = new["uvs"][diff]
+                buf[lay["uv"]:lay["uv"] + total] = u2.astype(dt).tobytes()
+                n_ch["uvs"] = int(diff.sum())
+    if offs.get("skin") and new.get("bones") is not None:
+        ds, stride = offs["skin"]
+        k = stride // 2
+        arr = np.frombuffer(buf, '<u1', N * stride, ds).reshape(N, stride).copy()
+        secs = md.get("sections") or []
+        sec_of = np.full(N, -1, np.int64)
+        for si, s in enumerate(secs):
+            sec_of[s["bv"]:s["bv"] + s["nv"]] = si
+        old_local, old_w = arr[:, :k], arr[:, k:]
+        nb, nw = new["bones"], new["weights"]
+        kk = min(k, nb.shape[1])
+        changed_v = 0
+        for v in np.nonzero(mask)[0]:
+            si = sec_of[v]
+            if si < 0:
+                continue
+            lut = secs[si]["bonemap"]
+            pairs = [(int(b), float(w)) for b, w in zip(nb[v, :kk], nw[v, :kk]) if w > 0]
+            inv = {int(g): li for li, g in enumerate(lut)}
+            ok = [(inv[b], w) for b, w in pairs if b in inv]
+            if len(ok) < len(pairs):
+                notes.append("%s: vertex %d is weighted to a bone outside its section's bone set (influence dropped)" % (name, v))
+            if not ok:
+                continue
+            tot = sum(w for _, w in ok)
+            q = np.zeros(k, np.int64)
+            ql = np.zeros(k, np.uint8)
+            for j, (li, w) in enumerate(sorted(ok, key=lambda x: -x[1])[:k]):
+                q[j], ql[j] = int(round(w / tot * 255)), li
+            q[0] += 255 - int(q.sum())
+            om = {int(a): int(b) for a, b in zip(old_local[v], old_w[v]) if b}
+            nm = {int(ql[j]): int(q[j]) for j in range(k) if q[j]}
+            if len(om) == len(nm) and all(abs(om.get(a, -99) - b) <= 2 for a, b in nm.items()):
+                continue
+            arr[v, :k] = ql
+            arr[v, k:] = q.astype(np.uint8)
+            changed_v += 1
+        if changed_v:
+            buf[ds:ds + N * stride] = arr.tobytes()
+            n_ch["skin"] = changed_v
+    return (bytes(buf), n_ch) if any(n_ch.values()) else (None, n_ch)
+
+
+# ==========================================================================
+# Exporter: collect data from Blender and write patched .uasset files
+# ==========================================================================
+_MIR = np.diag([1.0, -1.0, 1.0, 1.0])
+
+
+def _blender_img_rgba(img):
+    w, h = img.size
+    buf = np.empty(w * h * 4, np.float32)
+    img.pixels.foreach_get(buf)
+    return np.clip(np.rint(buf.reshape(h, w, 4)[::-1] * 255.0), 0, 255).astype(np.uint8)
+
+
+def _find_export(pkg, cls, name=None):
+    for e in pkg.exports:
+        if pkg.class_name(e) == cls and (name is None or e["name"] == name):
+            return e
+    return None
+
+
+def _decompose_local(L, scale):
+    """Blender 4x4 (relative to the bone) -> (UE 4x4 without scale in cm, scale vector)."""
+    L = np.array([list(r) for r in L], float)
+    S = np.linalg.norm(L[:3, :3], axis=0)
+    S[S == 0] = 1.0
+    M = np.eye(4)
+    M[:3, :3] = L[:3, :3] / S
+    M[:3, 3] = L[:3, 3] / scale
+    return _MIR @ M @ _MIR, S
+
+
+def collect_physics_edits(objs, notes):
+    """objs: Blender objects with ue_physics -> {source path: {export name: edits}}"""
+    out = {}
+    for o in objs:
+        kind, src, ex = o.get("ue_physics"), o.get("ue_source"), o.get("ue_export")
+        if not kind or not src or not ex or o.parent is None or o.parent.type != 'ARMATURE':
+            continue
+        scale = float(o.get("ue_scale", 0.01))
+        arm = o.parent
+        bone = arm.data.bones.get(o.parent_bone)
+        if bone is None:
+            continue
+        Bw = arm.matrix_world @ bone.matrix_local
+        L = Bw.inverted() @ o.matrix_world
+        M, S = _decompose_local(L, scale)
+        ed = out.setdefault(src, {}).setdefault(ex, {})
+        if kind == "constraint":
+            ed["constraint"] = {"frame1": M}
+            continue
+        shp, idx = o.get("ue_shape"), int(o.get("ue_shape_index", -1))
+        if shp not in ("box", "sphere", "sphyl") or idx < 0:
+            continue
+        co = np.empty(len(o.data.vertices) * 3, np.float32)
+        o.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        dim = (co.max(axis=0) - co.min(axis=0)) * S / scale
+        if shp == "box":
+            e = {"matrix": M, "size": tuple(float(x) for x in dim)}
+        else:
+            r = float(max(dim[0], dim[1]) * 0.5)
+            e = {"matrix": M, "radius": r, "length": max(0.0, float(dim[2]) - 2 * r) if shp == "sphyl" else 0.0}
+        ed.setdefault(shp, {})[idx] = e
+    return out
+
+
+def _loop_normals(mesh):
+    n = np.empty(len(mesh.loops) * 3, np.float32)
+    try:
+        mesh.corner_normals.foreach_get("vector", n)
+    except AttributeError:
+        mesh.calc_normals_split()
+        mesh.loops.foreach_get("normal", n)
+    return n.reshape(-1, 3)
+
+
+def collect_mesh_object(o, md, bone_idx, N, acc, notes):
+    """Fill the per-vertex arrays acc from one Blender object (vertices found through the ue_vid attribute)."""
+    me = o.data
+    attr = me.attributes.get("ue_vid")
+    if attr is None:
+        notes.append("%s: no ue_vid attribute (not created by this importer version), skipped" % o.name)
+        return
+    nv = len(me.vertices)
+    vid = np.empty(nv, np.int32)
+    attr.data.foreach_get("value", vid)
+    ok = (vid >= 0) & (vid < N)
+    first = np.zeros(nv, bool)
+    _, fi = np.unique(np.where(ok, vid, -1 - np.arange(nv)), return_index=True)
+    first[fi] = True
+    ok &= first
+    if ok.sum() < nv:
+        notes.append("%s: %d vertices without a valid / unique ue_vid (added or duplicated vertices) are not exported"
+                     % (o.name, int(nv - ok.sum())))
+    T = np.array([list(r) for r in (o.matrix_basis if o.parent is None else o.matrix_basis.__class__.Identity(4))], float)
+    co = np.empty(nv * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64)
+    co = co @ T[:3, :3].T + T[:3, 3]
+    scale = float(o.get("ue_scale", 0.0)) or acc["scale"]
+    ue = co * np.array([1.0, -1.0, 1.0]) / scale
+    v = vid[ok]
+    acc["pos"][v] = ue[ok]
+    acc["mask"][v] = True
+    # normals (corner normals averaged per vertex)
+    try:
+        ln = _loop_normals(me)
+        lv = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        s = np.zeros((nv, 3))
+        np.add.at(s, lv, ln)
+        nrm = np.linalg.norm(s, axis=1, keepdims=True)
+        nrm[nrm == 0] = 1
+        s = (s / nrm) @ T[:3, :3].T * np.array([1.0, -1.0, 1.0])
+        s /= np.maximum(np.linalg.norm(s, axis=1, keepdims=True), 1e-9)
+        acc["normals"][v] = s[ok]
+    except Exception as e:
+        notes.append("%s: normals not exported (%s)" % (o.name, e))
+    # UVs (first loop of each vertex, v flipped back)
+    if me.uv_layers:
+        uv = np.empty(len(me.loops) * 2, np.float32)
+        me.uv_layers[0].data.foreach_get("uv", uv)
+        uv = uv.reshape(-1, 2)
+        lv = np.empty(len(me.loops), np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        pv = np.zeros((nv, 2), np.float32)
+        seen = np.zeros(nv, bool)
+        firstloop = np.full(nv, -1)
+        for li in range(len(lv) - 1, -1, -1):          # first loop wins
+            firstloop[lv[li]] = li
+        has = firstloop >= 0
+        pv[has] = uv[firstloop[has]]
+        pv[:, 1] = 1.0 - pv[:, 1]
+        acc["uvs"][v] = pv[ok]
+    # skin weights
+    if o.vertex_groups and bone_idx:
+        gname = {g.index: bone_idx.get(g.name.lower(), -1) for g in o.vertex_groups}
+        K = acc["bones"].shape[1]
+        for i in np.nonzero(ok)[0]:
+            gs = sorted(((gname.get(g.group, -1), g.weight) for g in me.vertices[int(i)].groups if g.weight > 0),
+                        key=lambda x: -x[1])
+            gs = [(b, w) for b, w in gs if b >= 0][:K]
+            if gs:
+                tot = sum(w for _, w in gs)
+                for j, (b, w) in enumerate(gs):
+                    acc["bones"][vid[i], j] = b
+                    acc["weights"][vid[i], j] = w / tot
+                acc["has_skin"] = True
+
+
+def export_assets(context, directory, do_tex, do_phys, do_mesh, only_changed, report):
+    """Write patched copies of every imported asset that was changed in the scene. Returns the list of written files."""
+    notes, written = [], []
+    os.makedirs(directory, exist_ok=True)
+
+    def out_path(src):
+        return os.path.join(directory, os.path.basename(src))
+
+    def finish(pkg, blobs, payload, label):
+        if not blobs:
+            return
+        pp = PackagePatch(pkg)
+        dst = out_path(pkg.path)
+        pp.write(dst, blobs, payload)
+        written.append(dst)
+        report({'INFO'}, "Exported %s: %s" % (label, dst))
+
+    # ---- textures
+    if do_tex:
+        for img in bpy.data.images:
+            src = img.get("ue_source")
+            if not src or not os.path.exists(src) or img.size[0] == 0:
+                continue
+            try:
+                pkg = Package(src)
+                exp = _find_export(pkg, "Texture2D")
+                if exp is None:
+                    continue
+                rgba = _blender_img_rgba(img)
+                if only_changed:
+                    ref = decode_texture_package(pkg, src)
+                    if ref is not None and ref[2].shape == rgba.shape and \
+                            np.abs(ref[2].astype(np.int16) - rgba).max() <= 1:
+                        continue
+                blob, payload = build_texture_export(pkg, exp, rgba)
+                finish(pkg, {pkg.exports.index(exp): blob}, payload, "texture " + img.name)
+            except Exception as e:
+                notes.append("texture %s: %s" % (img.name, e))
+    # ---- physics assets
+    if do_phys:
+        objs = [o for o in bpy.data.objects if o.get("ue_physics") and o.get("ue_source")]
+        for src, per_exp in collect_physics_edits(objs, notes).items():
+            try:
+                pkg = Package(src)
+                blobs = {}
+                for exp in pkg.exports:
+                    ed = per_exp.get(exp["name"])
+                    if ed:
+                        b = patch_physics_blob(pkg, exp, ed, notes)
+                        if b is not None:
+                            blobs[pkg.exports.index(exp)] = b
+                if blobs or not only_changed:
+                    finish(pkg, blobs, None, "physics asset " + os.path.basename(src))
+                else:
+                    pass
+            except Exception as e:
+                notes.append("physics asset %s: %s" % (os.path.basename(src), e))
+    # ---- meshes
+    if do_mesh:
+        groups = {}
+        for o in bpy.data.objects:
+            if o.type == 'MESH' and o.get("ue_source") and o.get("ue_class") in ("StaticMesh", "SkeletalMesh"):
+                groups.setdefault((o["ue_source"], o["ue_export"], o["ue_class"]), []).append(o)
+        for (src, ename, cls), objs in groups.items():
+            try:
+                pkg = Package(src)
+                exp = _find_export(pkg, cls, ename)
+                md = extract_mesh(pkg, exp, cls == "SkeletalMesh")
+                if md is None:
+                    notes.append("%s: template mesh could not be parsed" % ename)
+                    continue
+                N = md["offs"]["N"]
+                K = 8
+                acc = {"pos": md["pos"].astype(np.float64).copy(), "normals": md["normals"].astype(np.float64).copy()
+                       if md["normals"] is not None else None,
+                       "uvs": md["uvs"].astype(np.float64).copy() if md["uvs"] is not None else None,
+                       "bones": np.zeros((N, K), np.int64), "weights": np.zeros((N, K)), "mask": np.zeros(N, bool),
+                       "scale": 0.01, "has_skin": False}
+                skel = md.get("skeleton")
+                bone_idx = {n.lower(): i for i, n in enumerate(skel["names"])} if skel else {}
+                for o in objs:
+                    collect_mesh_object(o, md, bone_idx, N, acc, notes)
+                blob = pkg.export_blob(exp)
+                new = {"pos": acc["pos"], "normals": acc["normals"], "uvs": acc["uvs"], "mask": acc["mask"],
+                       "bones": acc["bones"] if acc["has_skin"] else None, "weights": acc["weights"]}
+                nb, counts = patch_mesh_blob(blob, md, new, notes, ename)
+                if nb is None and only_changed:
+                    continue
+                report({'INFO'}, "%s: changed vertices - positions %d, normals %d, UVs %d, skin weights %d"
+                       % (ename, counts["pos"], counts["normals"], counts["uvs"], counts["skin"]))
+                finish(pkg, {pkg.exports.index(exp): nb} if nb is not None else {}, None, "mesh " + ename)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                notes.append("mesh %s: %s" % (ename, e))
+    for n in notes[:40]:
+        report({'WARNING'}, n)
+    return written
+
+
+class EXPORT_OT_uasset(bpy.types.Operator):
+    """Write patched copies of the imported UE 4.23 assets (textures, physics assets, static / skeletal meshes)"""
+    bl_idname = "export_scene.uasset_ue423"
+    bl_label = "Export UE 4.23 .uasset (patch)"
+    bl_options = {'REGISTER'}
+
+    directory: StringProperty(name="Output Folder", subtype='DIR_PATH',
+                              description="Patched .uasset (and .uexp) files are written here, next to nothing else is touched")
+    export_textures: BoolProperty(name="Textures", default=True,
+                                  description="Re-encode Blender images that came from a Texture2D (BC1/BC3/BC5/BGRA8/G8 as in the original)")
+    export_physics: BoolProperty(name="Physics Assets", default=True,
+                                 description="Write the wire-frame bodies and constraint empties back into the PhysicsAsset")
+    export_meshes: BoolProperty(name="Meshes", default=True,
+                                description="Write positions, normals, UVs and skin weights back into Static / Skeletal Meshes "
+                                            "(vertex count and triangles must be unchanged)")
+    only_changed: BoolProperty(name="Only Changed Assets", default=True,
+                               description="Skip assets whose data is identical to the original")
+
+    def invoke(self, context, event):
+        if not self.directory:
+            self.directory = _pref(context, "export_dir")
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def execute(self, context):
+        d = bpy.path.abspath(self.directory)
+        if not d:
+            self.report({'ERROR'}, "Choose an output folder")
+            return {'CANCELLED'}
+        w = export_assets(context, d, self.export_textures, self.export_physics, self.export_meshes,
+                          self.only_changed, self.report)
+        self.report({'INFO'}, "%d asset file(s) written to %s" % (len(w), d) if w else "Nothing to export (no changes)")
+        return {'FINISHED'}
+
+
+def menu_func_export(self, context):
+    self.layout.operator(EXPORT_OT_uasset.bl_idname, text="UE 4.23 Asset patch (.uasset)")
 
 
 # ==========================================================================
@@ -4893,6 +5815,7 @@ class IMPORT_OT_uasset_texture(bpy.types.Operator, ImportHelper):
             old.name = name + "_old"
             old = None
         img = old or bpy.data.images.new(name, w, h, alpha=True)
+        img["ue_source"] = filepath
         buf = np.empty(rgba.shape, np.float32)
         np.multiply(rgba[::-1], np.float32(1.0 / 255.0), out=buf)
         img.pixels.foreach_set(buf.ravel())
@@ -5022,11 +5945,15 @@ def register():
     bpy.utils.register_class(IMPORT_OT_uasset)
     bpy.utils.register_class(IMPORT_OT_uasset_texture)
     bpy.utils.register_class(IMPORT_OT_uasset_material)
+    bpy.utils.register_class(EXPORT_OT_uasset)
     bpy.types.TOPBAR_MT_file_import.append(menu_func)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 
 def unregister():
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func)
+    bpy.utils.unregister_class(EXPORT_OT_uasset)
     bpy.utils.unregister_class(IMPORT_OT_uasset_material)
     bpy.utils.unregister_class(IMPORT_OT_uasset_texture)
     bpy.utils.unregister_class(IMPORT_OT_uasset)

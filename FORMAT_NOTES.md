@@ -698,3 +698,12 @@ The JSON exports (MM_Eye plus ten instances) carry parameter names, defaults and
 - Most animal physics assets are tiny: Birds / BlueJay / Butterfly / SeaGull have one body (Hips or Root) and 3-11 constraints, Rabbit 2 bodies, Squirrel 3, Dog 1 body and 31 constraints, Doe 25 bodies and 33 constraints.
 - Standalone `Skeleton` assets (`CH_Doe_Skeleton`) now import as an armature (reference pose from the asset; matches the mesh's own armature to 0.1 mm).
 - The mesh materials (`MI_Doe01`, `MI_Dog01_Body`, ...) were not among the uploads, so the meshes import with the grey fallback material until those files are in the Content folder.
+
+
+## Exporter notes (v0.6.0)
+
+* Package patching: the header (names, imports, exports) is kept byte for byte. Only each export's SerialSize / SerialOffset and BulkDataStartOffset (summary, found by value, 8 bytes after the end of the asset-registry offset) are recomputed; an unchanged repack reproduces the original bytes (checked on 155 packages).
+* Texture rebuild: properties and the 12-byte tail are kept; the mip table is regenerated. Mips that the template stored in the end region (bulk flags 0x401, offsets relative to the end of the exports) go there again, small trailing mips stay inline (0x48, absolute offset = position after the offset field). The skip offset after the pixel format FName points to the end of the platform data.
+* Encoders: BC1 = inset bounding box endpoints (3-colour mode when alpha < 128 texels exist), BC3 = BC4 alpha + BC1 colour, BC5 = two BC4, BC4 = block min/max 8-value mode. Mean error against the source image about 0.9 / 255 on the sample textures.
+* Physics: a tagged-property walker records the byte position of each value (`walk_tagged`); only floats that exist in the template are overwritten, and only when they differ from the stored value.
+* Meshes: positions are float32 at the position buffer, packed tangents are 8 (or 16 hi-precision) bytes per vertex with TangentZ in the second half, UVs half or full float, skin weights are `[local bone index x k][uint8 weight x k]` per vertex through the section bone map, weights re-quantised to sum to 255.

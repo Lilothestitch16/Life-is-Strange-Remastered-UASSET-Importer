@@ -174,6 +174,19 @@ This is a community tool for personal/modding use. It is not affiliated with Squ
 
 **Skeleton assets.** A lone `Skeleton` .uasset (for example `CH_Doe_Skeleton`) imports as an armature. The EP1 animals (Birds, BlueJay, Butterfly, Doe, Dog, Rabbit, SeaGull, Squirrel) and their physics assets import with the normal options.
 
+
+## Exporter (File > Export > UE 4.23 Asset patch)
+
+The exporter **patches the original .uasset** of everything you imported: it re-reads the source file (the path is stored on the Blender object / image as `ue_source`), replaces the changed data and writes a copy into the folder you choose (plus the `.uexp` when the original has one). Originals are never modified. An asset you did not change is skipped (or written byte-identical with *Only Changed Assets* off).
+
+| Asset | What is written back |
+|---|---|
+| Texture2D | Pixels of the Blender image, any size: BC1 / BC3 / BC5 / BGRA8 / G8 as in the original, new mip chain, same bulk-data layout and properties |
+| PhysicsAsset | Box / sphere / capsule transforms and sizes (edit the wire-frame objects), constraint frame 1 (move / rotate the empties) |
+| StaticMesh / SkeletalMesh | LOD0 vertex positions, normals (and tangents), UV0, skin weights (vertex groups named like the bones) |
+
+Limits: meshes must keep their vertex count and triangles (edit, don't add or delete; objects from a split import are matched through the `ue_vid` vertex attribute); a skin weight can only use bones of its section's bone set; bounds, LOD1+ and the Skeleton asset's bone transforms are not rewritten; PhysicsAsset properties stored as the default value (zero Center, identity Rotation, Pos1 = 0) cannot be added in place and are reported; convex hulls are not exported. The output has not been loaded in the game or the engine: keep your originals.
+
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ce84505-f1da-4c01-b1c6-2c2509ed1434" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/18c32316-ed5f-45aa-9e05-3f69f6cc2a43" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a756da94-b926-4225-a8a9-5c5fbc438b17" />
