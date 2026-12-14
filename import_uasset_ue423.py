@@ -3753,6 +3753,43 @@ def add_morph_shape_keys(obj, vmap, N, morphs, scale):
     return made
 
 
+def _wrap_hair_uvs(uvs, faces, tri_mat, mats):
+    """The game tiles hair textures: card UVs lie far outside 0-1 (several tiles in U, negative values). Every connected card
+    (vertices joined through the hair triangles) is moved by whole texture tiles so its centre lies in the 0-1 tile.
+    Whole-tile shifts do not change how a repeating texture looks, but UV editors / other DCC tools show the hair inside 0-1.
+    Returns a new (N,2) array (or the input when there is nothing to do)."""
+    hair_slots = [i for i, m in enumerate(mats) if m is not None and m.get("ue_hair")]
+    if not hair_slots or uvs is None:
+        return uvs
+    sel = np.isin(np.clip(tri_mat, 0, len(mats) - 1), hair_slots)
+    if not sel.any():
+        return uvs
+    f = faces[sel]
+    vi = np.unique(f.ravel())
+    lab = np.arange(len(uvs), dtype=np.int64)
+    ea = np.concatenate([f[:, 0], f[:, 1], f[:, 2]])
+    eb = np.concatenate([f[:, 1], f[:, 2], f[:, 0]])
+    for _ in range(100000):                      # min-label propagation = connected components
+        m = np.minimum(lab[ea], lab[eb])
+        new = lab.copy()
+        np.minimum.at(new, ea, m)
+        np.minimum.at(new, eb, m)
+        new = new[new]                           # pointer jumping speeds up long strips
+        if np.array_equal(new, lab):
+            break
+        lab = new
+    out = uvs.astype(np.float32).copy()
+    l = lab[vi]
+    order = np.argsort(l, kind="stable")
+    vs, ls = vi[order], l[order]
+    cut = np.concatenate(([0], np.nonzero(np.diff(ls))[0] + 1, [len(ls)]))
+    for a, b in zip(cut[:-1], cut[1:]):
+        idx = vs[a:b]
+        c = out[idx]
+        out[idx] -= np.floor((c.min(axis=0) + c.max(axis=0)) * 0.5).astype(np.float32)   # tile that holds the card's centre
+    return out
+
+
 def build_object(name, md, scale, use_normals, bl_materials, face_mask=None):
     """Create one mesh object. face_mask (bool per triangle of md["faces"]) builds only those triangles (split import);
     returns (object, vmap) where vmap lists the md vertex index of every new vertex (None = all, in order)."""
@@ -3802,7 +3839,13 @@ def build_object(name, md, scale, use_normals, bl_materials, face_mask=None):
     vid.data.foreach_set("value", (np.arange(len(verts_all)) if vmap is None else vmap).astype(np.int32))
     mesh["ue_vcount"] = int(len(verts_all))
 
-    uvs = md["uvs"] if (md["uvs"] is None or vmap is None) else md["uvs"][vmap]
+    if md.get("_wrap_uv") and md["uvs"] is not None and bl_materials:
+        if "_uv_wrapped" not in md:             # computed once against the whole mesh, shared by the split parts
+            md["_uv_wrapped"] = _wrap_hair_uvs(md["uvs"], faces, tri_mat, bl_materials)
+        src_uv = md["_uv_wrapped"]
+    else:
+        src_uv = md["uvs"]
+    uvs = src_uv if (src_uv is None or vmap is None) else src_uv[vmap]
     if uvs is not None:
         layer = mesh.uv_layers.new(name="UVMap")
         loop_v = np.empty(len(mesh.loops), dtype=np.int64)
@@ -4281,6 +4324,7 @@ def import_mesh_export(ctx, pkg, exp, cls, opt, report, allow_split=True):
 
     if not getattr(opt, "hair_occlusion", True):
         md["_occ"] = None
+    md["_wrap_uv"] = bool(getattr(opt, "wrap_hair_uvs", True))
     mode = getattr(opt, "split_mode", "NONE") if allow_split else "NONE"
     groups = split_groups(md, bl_mats, mode) if mode != "NONE" else []
     if mode != "NONE" and not groups:
@@ -5204,10 +5248,12 @@ def patch_mesh_blob(blob, md, new, notes, name=""):
         if total and total % N == 0:
             per = total // N // isz
             u = np.frombuffer(buf, dt, N * per, lay["uv"]).reshape(N, per).astype(np.float32)
-            diff = mask & (np.abs(u[:, :2] - new["uvs"]).max(axis=1) > (1e-4 if lay["full_uv"] else 2e-3))
+            dd = new["uvs"] - u[:, :2]
+            dd = dd - np.rint(dd)                         # whole-tile shifts (wrapped hair UVs) are not changes
+            diff = mask & (np.abs(dd).max(axis=1) > (1e-4 if lay["full_uv"] else 2e-3))
             if diff.any():
                 u2 = u.copy()
-                u2[diff, :2] = new["uvs"][diff]
+                u2[diff, :2] = u[diff, :2] + dd[diff]     # keep the original tile of the asset
                 buf[lay["uv"]:lay["uv"] + total] = u2.astype(dt).tobytes()
                 n_ch["uvs"] = int(diff.sum())
     if offs.get("skin") and new.get("bones") is not None:
@@ -5703,6 +5749,10 @@ class IMPORT_OT_uasset(bpy.types.Operator, ImportHelper):
         name="Decode Textures In Parallel", default=True,
         description="Decode a character's .uasset textures on several threads before building its materials (faster). "
                     "Turn off if you run into memory trouble with many 4K textures")
+    wrap_hair_uvs: BoolProperty(
+        name="Wrap Hair UVs into 0-1", default=True,
+        description="The game tiles hair textures, so hair-card UVs lie several tiles outside 0-1. Move every card by whole tiles "
+                    "into the 0-1 tile (the repeating texture looks the same, UV editors in other programs show the hair inside the tile)")
     hair_occlusion: BoolProperty(
         name="Bake Hair Root Occlusion", default=True,
         description="Bake the geometric occlusion that darkens the hair roots (about half a second per character; "
