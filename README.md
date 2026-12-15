@@ -192,6 +192,9 @@ Limits: meshes must keep their vertex count and triangles (edit, don't add or de
 
 **Import Morph Targets** (import dialog, on by default) turns every `MorphTarget` export of a SkeletalMesh package into a shape key (a *Basis* key plus one key per morph, value 0, range 0..1). Split imports get the keys on each part that the morph touches. Only LOD0 position deltas are used; tangent deltas are ignored. **Export Morph Targets** (export dialog, on by default) writes the shape keys back: each key whose name matches a MorphTarget of the mesh package updates that morph's position deltas (key minus Basis) and, for morphs you changed, their tangent (normal) deltas. The vertex set of a morph is fixed: vertices outside the original morph that you move are reported and skipped, and morphs you didn't change are left byte-identical.
 
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ce84505-f1da-4c01-b1c6-2c2509ed1434" />
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/18c32316-ed5f-45aa-9e05-3f69f6cc2a43" />
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/a756da94-b926-4225-a8a9-5c5fbc438b17" />
+## Previews
+
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/7d9b264e-8b09-4924-952b-070cf4ce1e93" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/6350efd3-e54d-4d82-82e4-e821f995b48f" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/8882cc87-f83d-45a8-8425-813bd0ea2221" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ca1862d-f22b-447e-b0e3-4a40e6061d15" />
