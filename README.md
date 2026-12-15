@@ -194,7 +194,7 @@ Limits: meshes must keep their vertex count and triangles (edit, don't add or de
 
 ## Previews
 
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/7d9b264e-8b09-4924-952b-070cf4ce1e93" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/58f25f1a-5c15-43ba-b9b4-9bfe6e13bc7b" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/6350efd3-e54d-4d82-82e4-e821f995b48f" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/8882cc87-f83d-45a8-8425-813bd0ea2221" />
 <img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/4ca1862d-f22b-447e-b0e3-4a40e6061d15" />
